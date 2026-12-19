@@ -1,32 +1,50 @@
-//! SQL planner: translates ParsedStatements into CRDT operations.
+//! SQL planner: turns parsed statements into CRDT operations.
+//!
+//! Constraints are checked here against the local state, like any SQL
+//! database would: a local write that breaks UNIQUE, NOT NULL, the primary
+//! key or a foreign key is rejected. Conflicts can therefore only come from
+//! concurrent writes on different peers, and those are resolved on the
+//! converged state by `crate::constraints::derived`.
+//!
+//! Operations come back with an empty causal context; the engine fills it in
+//! (`CrdtOp::set_ctx`) right before applying each one.
 
 use crate::constraints::fk_resolution::{FkPolicy, FkResolver};
 use crate::crdt::{
-    clocks::HlcClock,
-    merge::CrdtOp,
+    clocks::{HlcClock, VersionVector},
+    merge::{Cell, CrdtOp, TableSchema},
 };
-use crate::sql::parser::{ParsedStatement, SqlValue};
-use crate::storage::row_store::RowStore;
+use crate::sql::parser::{ParsedStatement, SqlExpr, SqlValue};
+use crate::storage::row_store::{RowStore, TableState};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use thiserror::Error;
 
+/// Column name to value, for one row.
+type RowValues = BTreeMap<String, Option<Vec<u8>>>;
+
 #[derive(Debug, Error)]
 pub enum PlanError {
-    #[error("Table '{0}' not found")]
+    #[error("table '{0}' not found")]
     TableNotFound(String),
-    #[error("Column '{0}' not found in table '{1}'")]
+    #[error("table '{0}' already exists")]
+    TableExists(String),
+    #[error("column '{0}' not found in table '{1}'")]
     ColumnNotFound(String, String),
     #[error("FK violation: {0}")]
     FkViolation(String),
-    #[error("Row '{0}' not found")]
-    RowNotFound(String),
-    #[error("No primary key column defined for table '{0}'")]
+    #[error("no primary key column defined for table '{0}'")]
     NoPrimaryKey(String),
-    #[error("Missing value for NOT NULL column '{0}'")]
+    #[error("NOT NULL constraint failed: {0}")]
     NullConstraint(String),
+    #[error("UNIQUE constraint failed: {0}")]
+    UniqueViolation(String),
+    #[error("cannot update primary key column '{0}'")]
+    PrimaryKeyUpdate(String),
+    #[error("{0}")]
+    Invalid(String),
 }
 
-/// Plans SQL statements into sequences of CRDT operations.
 pub struct Planner {
     pub clock: Arc<HlcClock>,
     pub fk_resolver: FkResolver,
@@ -40,7 +58,6 @@ impl Planner {
         }
     }
 
-    /// Plan a parsed statement into CRDT operations.
     pub fn plan(
         &self,
         stmt: ParsedStatement,
@@ -49,32 +66,45 @@ impl Planner {
     ) -> Result<Vec<CrdtOp>, PlanError> {
         match stmt {
             ParsedStatement::CreateTable { schema } => {
-                let hlc = self.clock.tick();
-                Ok(vec![CrdtOp::CreateTable { table: schema.name.clone(), schema, hlc }])
+                if store.get_table(&schema.name).is_some() {
+                    return Err(PlanError::TableExists(schema.name));
+                }
+                // Foreign keys are checked against the parent's primary key.
+                for fk in &schema.foreign_keys {
+                    let parent = if fk.ref_table == schema.name {
+                        &schema
+                    } else {
+                        &table(store, &fk.ref_table)?.schema
+                    };
+                    if parent.primary_key_col() != Some(fk.ref_column.as_str()) {
+                        return Err(PlanError::Invalid(format!(
+                            "foreign key {}.{} must reference the primary key of '{}'",
+                            schema.name, fk.column, fk.ref_table
+                        )));
+                    }
+                }
+                Ok(vec![CrdtOp::CreateTable {
+                    table: schema.name.clone(),
+                    schema,
+                    hlc: self.clock.tick(),
+                }])
             }
-
-            ParsedStatement::CreateIndex { index_name: _, table_name: _, columns: _ } => {
-                // Indexes are derived — CreateIndex is a no-op at the CRDT layer
-                // (the index manager will rebuild from state)
-                Ok(vec![])
-            }
-
-            ParsedStatement::Insert { table, columns, values } => {
-                self.plan_insert(&table, columns, values, store, params)
-            }
-
-            ParsedStatement::Update { table, assignments, filter } => {
-                self.plan_update(&table, assignments, filter, store, params)
-            }
-
+            // Indexes are derived from row state and are not replicated.
+            ParsedStatement::CreateIndex { .. } => Ok(vec![]),
+            ParsedStatement::Insert {
+                table,
+                columns,
+                values,
+            } => self.plan_insert(&table, columns, values, store, params),
+            ParsedStatement::Update {
+                table,
+                assignments,
+                filter,
+            } => self.plan_update(&table, assignments, filter, store, params),
             ParsedStatement::Delete { table, filter } => {
                 self.plan_delete(&table, filter, store, params)
             }
-
-            ParsedStatement::Select { .. } => {
-                // SELECT is handled by the executor, not the planner
-                Ok(vec![])
-            }
+            ParsedStatement::Select { .. } => Ok(vec![]),
         }
     }
 
@@ -86,210 +116,236 @@ impl Planner {
         store: &RowStore,
         params: &[SqlValue],
     ) -> Result<Vec<CrdtOp>, PlanError> {
-        let table_state = store.get_table(table_name)
-            .ok_or_else(|| PlanError::TableNotFound(table_name.to_string()))?;
-        let schema = table_state.schema.clone();
+        let table = table(store, table_name)?;
+        let schema = &table.schema;
+        let pk_col = schema
+            .primary_key_col()
+            .ok_or_else(|| PlanError::NoPrimaryKey(table_name.to_string()))?;
 
-        let pk_col = schema.primary_key_col()
-            .ok_or_else(|| PlanError::NoPrimaryKey(table_name.to_string()))?
-            .to_string();
-
-        let mut ops = Vec::new();
-
+        let mut new_rows: Vec<(String, RowValues)> = Vec::new();
         for row_vals in values {
-            let hlc = self.clock.tick();
-
-            // Build column → value map
-            let col_val_pairs: Vec<(String, SqlValue)> = if columns.is_empty() {
-                // Positional: match schema column order
-                schema.columns.iter().zip(row_vals.iter())
-                    .map(|(col, val)| (col.name.clone(), val.clone()))
-                    .collect()
+            let names: Vec<String> = if columns.is_empty() {
+                schema.columns.iter().map(|c| c.name.clone()).collect()
             } else {
-                columns.iter().zip(row_vals.iter())
-                    .map(|(col, val)| (col.clone(), val.clone()))
-                    .collect()
+                columns.clone()
             };
+            if row_vals.len() != names.len() {
+                return Err(PlanError::Invalid(format!(
+                    "{} values for {} columns",
+                    row_vals.len(),
+                    names.len()
+                )));
+            }
 
-            // Resolve parameterized values
-            let cells: Vec<(String, Option<Vec<u8>>)> = col_val_pairs.iter()
-                .map(|(col, val)| {
-                    let bytes = val.to_bytes_with_params(params);
-                    (col.clone(), bytes)
-                })
-                .collect();
-
-            // Get PK value
-            let pk_val = cells.iter()
-                .find(|(col, _)| col == &pk_col)
-                .and_then(|(_, v)| v.as_ref())
-                .map(|v| String::from_utf8_lossy(v).to_string())
-                .ok_or_else(|| PlanError::ColumnNotFound(pk_col.clone(), table_name.to_string()))?;
-
-            // FK validation
-            for fk in &schema.foreign_keys {
-                if let Some(fk_val_bytes) = cells.iter()
-                    .find(|(col, _)| col == &fk.column)
-                    .and_then(|(_, v)| v.as_ref())
-                {
-                    let fk_val = String::from_utf8_lossy(fk_val_bytes);
-                    self.fk_resolver
-                        .validate_insert(store, &fk_val, &fk.ref_table)
-                        .map_err(PlanError::FkViolation)?;
+            let mut cells: RowValues = BTreeMap::new();
+            for (name, val) in names.iter().zip(&row_vals) {
+                check_column(schema, name)?;
+                cells.insert(name.clone(), val.to_bytes_with_params(params));
+            }
+            for col in &schema.columns {
+                if !cells.contains_key(&col.name) {
+                    cells.insert(col.name.clone(), col.default_value.clone());
+                }
+                if (col.not_null || col.primary_key) && cells[&col.name].is_none() {
+                    return Err(PlanError::NullConstraint(format!(
+                        "{}.{}",
+                        table_name, col.name
+                    )));
                 }
             }
 
-            // NOT NULL checks
-            for col_def in &schema.columns {
-                if col_def.not_null && !col_def.primary_key {
-                    let has_val = cells.iter().any(|(c, v)| c == &col_def.name && v.is_some());
-                    let has_default = col_def.default_value.is_some();
-                    if !has_val && !has_default {
-                        return Err(PlanError::NullConstraint(col_def.name.clone()));
-                    }
-                }
+            let pk =
+                String::from_utf8_lossy(cells[pk_col].as_deref().unwrap_or_default()).into_owned();
+            if table.membership.is_live(&pk) || new_rows.iter().any(|(id, _)| *id == pk) {
+                return Err(PlanError::UniqueViolation(format!(
+                    "{}.{}",
+                    table_name, pk_col
+                )));
             }
-
-            // Emit InsertRow op
-            ops.push(CrdtOp::InsertRow {
-                table: table_name.to_string(),
-                row_id: pk_val.clone(),
-                hlc: hlc.clone(),
-                cells: cells.clone(),
-            });
-
-            // Emit ReserveUnique for each UNIQUE column
-            for col_def in schema.columns.iter().filter(|c| c.unique) {
-                if let Some(val_bytes) = cells.iter()
-                    .find(|(c, _)| c == &col_def.name)
-                    .and_then(|(_, v)| v.as_ref())
-                {
-                    ops.push(CrdtOp::ReserveUnique {
-                        table: table_name.to_string(),
-                        column: col_def.name.clone(),
-                        value: val_bytes.clone(),
-                        row_id: pk_val.clone(),
-                        hlc: hlc.clone(),
-                    });
-                }
-            }
-
-            // Emit ReserveUnique for composite UNIQUE constraints
-            for composite_cols in &schema.composite_unique_constraints {
-                if let Some(key_bytes) = crate::crdt::merge::TableSchema::composite_key_value(
-                    composite_cols, &cells
-                ) {
-                    let key_col = crate::crdt::merge::TableSchema::composite_key_name(composite_cols);
-                    ops.push(CrdtOp::ReserveUnique {
-                        table: table_name.to_string(),
-                        column: key_col,
-                        value: key_bytes,
-                        row_id: pk_val.clone(),
-                        hlc: hlc.clone(),
-                    });
-                }
-            }
+            self.check_foreign_keys(store, schema, &cells)?;
+            new_rows.push((pk, cells));
         }
 
-        Ok(ops)
+        check_unique(table, &new_rows)?;
+
+        Ok(new_rows
+            .into_iter()
+            .map(|(row_id, cells)| CrdtOp::InsertRow {
+                table: table_name.to_string(),
+                row_id,
+                hlc: self.clock.tick(),
+                ctx: VersionVector::new(),
+                cells: cells.into_iter().collect(),
+            })
+            .collect())
     }
 
     fn plan_update(
         &self,
         table_name: &str,
         assignments: Vec<(String, SqlValue)>,
-        filter: Option<crate::sql::parser::SqlExpr>,
+        filter: Option<SqlExpr>,
         store: &RowStore,
         params: &[SqlValue],
     ) -> Result<Vec<CrdtOp>, PlanError> {
-        let table_state = store.get_table(table_name)
-            .ok_or_else(|| PlanError::TableNotFound(table_name.to_string()))?;
+        let table = table(store, table_name)?;
+        let schema = &table.schema;
 
-        let schema = table_state.schema.clone();
-        let _pk_col = schema.primary_key_col()
-            .ok_or_else(|| PlanError::NoPrimaryKey(table_name.to_string()))?
-            .to_string();
-
-        // Find matching rows (visible only — OPTION B: updates also go to tombstoned rows,
-        // but SQL UPDATE semantics only apply to visible rows)
-        let matching_rows: Vec<String> = table_state.visible_rows()
-            .iter()
-            .filter(|(_, row)| {
-                filter.as_ref().map_or(true, |f| {
-                    f.evaluate(&|col: &str| row.read_cell(col).map(|b| b.to_vec()))
-                })
-            })
-            .map(|(id, _)| id.to_string())
-            .collect();
-
-        let cells: Vec<(String, Option<Vec<u8>>)> = assignments.iter()
-            .map(|(col, val)| (col.clone(), val.to_bytes_with_params(params)))
-            .collect();
-
-        let mut ops = Vec::new();
-        for row_id in matching_rows {
-            let hlc = self.clock.tick();
-            ops.push(CrdtOp::UpdateCells {
-                table: table_name.to_string(),
-                row_id: row_id.clone(),
-                hlc: hlc.clone(),
-                cells: cells.clone(),
-            });
-
-            // Emit ReserveUnique for any UNIQUE columns being updated
-            for col_def in schema.columns.iter().filter(|c| c.unique) {
-                if let Some(new_val_bytes) = cells.iter()
-                    .find(|(c, _)| c == &col_def.name)
-                    .and_then(|(_, v)| v.as_ref())
-                {
-                    ops.push(CrdtOp::ReserveUnique {
-                        table: table_name.to_string(),
-                        column: col_def.name.clone(),
-                        value: new_val_bytes.clone(),
-                        row_id: row_id.clone(),
-                        hlc: hlc.clone(),
-                    });
-                }
+        let mut cells: Vec<Cell> = Vec::new();
+        for (col, val) in &assignments {
+            let def = check_column(schema, col)?;
+            if def.primary_key {
+                return Err(PlanError::PrimaryKeyUpdate(col.clone()));
             }
+            let bytes = val.to_bytes_with_params(params);
+            if def.not_null && bytes.is_none() {
+                return Err(PlanError::NullConstraint(format!("{}.{}", table_name, col)));
+            }
+            cells.push((col.clone(), bytes));
         }
+        let assigned: RowValues = cells.iter().cloned().collect();
+        self.check_foreign_keys(store, schema, &assigned)?;
 
-        Ok(ops)
+        let matching = matching_rows(table, filter.as_ref(), params);
+        let updated_rows: Vec<(String, RowValues)> = matching
+            .iter()
+            .map(|id| {
+                let mut row = current_values(table, id);
+                row.extend(assigned.clone());
+                (id.clone(), row)
+            })
+            .collect();
+        check_unique(table, &updated_rows)?;
+
+        Ok(matching
+            .into_iter()
+            .map(|row_id| CrdtOp::UpdateCells {
+                table: table_name.to_string(),
+                row_id,
+                hlc: self.clock.tick(),
+                ctx: VersionVector::new(),
+                cells: cells.clone(),
+            })
+            .collect())
     }
-
 
     fn plan_delete(
         &self,
         table_name: &str,
-        filter: Option<crate::sql::parser::SqlExpr>,
+        filter: Option<SqlExpr>,
         store: &RowStore,
-        _params: &[SqlValue],
+        params: &[SqlValue],
     ) -> Result<Vec<CrdtOp>, PlanError> {
-        let table_state = store.get_table(table_name)
-            .ok_or_else(|| PlanError::TableNotFound(table_name.to_string()))?;
-
-        let fk_tombstone = matches!(self.fk_resolver.policy, FkPolicy::Tombstone);
-
-        let matching_rows: Vec<String> = table_state.visible_rows()
-            .iter()
-            .filter(|(_, row)| {
-                filter.as_ref().map_or(true, |f| {
-                    f.evaluate(&|col: &str| row.read_cell(col).map(|b| b.to_vec()))
-                })
-            })
-            .map(|(id, _)| id.to_string())
-            .collect();
-
-        let mut ops = Vec::new();
-        for row_id in matching_rows {
-            let hlc = self.clock.tick();
-            ops.push(CrdtOp::DeleteRow {
+        let table = table(store, table_name)?;
+        let fk_tombstone = self.fk_resolver.policy == FkPolicy::Tombstone;
+        Ok(matching_rows(table, filter.as_ref(), params)
+            .into_iter()
+            .map(|row_id| CrdtOp::DeleteRow {
                 table: table_name.to_string(),
                 row_id,
-                hlc,
+                hlc: self.clock.tick(),
+                ctx: VersionVector::new(),
                 fk_tombstone,
-            });
-        }
-
-        Ok(ops)
+            })
+            .collect())
     }
+
+    fn check_foreign_keys(
+        &self,
+        store: &RowStore,
+        schema: &TableSchema,
+        cells: &RowValues,
+    ) -> Result<(), PlanError> {
+        for fk in &schema.foreign_keys {
+            if let Some(Some(value)) = cells.get(&fk.column) {
+                self.fk_resolver
+                    .validate_insert(store, &String::from_utf8_lossy(value), &fk.ref_table)
+                    .map_err(PlanError::FkViolation)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn table<'a>(store: &'a RowStore, name: &str) -> Result<&'a TableState, PlanError> {
+    store
+        .get_table(name)
+        .ok_or_else(|| PlanError::TableNotFound(name.to_string()))
+}
+
+fn check_column<'a>(
+    schema: &'a TableSchema,
+    name: &str,
+) -> Result<&'a crate::crdt::merge::ColumnDef, PlanError> {
+    schema
+        .columns
+        .iter()
+        .find(|c| c.name == name)
+        .ok_or_else(|| PlanError::ColumnNotFound(name.to_string(), schema.name.clone()))
+}
+
+/// Visible rows matching the WHERE clause, sorted by row id.
+fn matching_rows(table: &TableState, filter: Option<&SqlExpr>, params: &[SqlValue]) -> Vec<String> {
+    table
+        .visible_rows()
+        .into_iter()
+        .filter(|(_, row)| {
+            filter.is_none_or(|f| {
+                f.evaluate(&|col: &str| row.read_cell(col).map(|b| b.to_vec()), params)
+            })
+        })
+        .map(|(id, _)| id.to_string())
+        .collect()
+}
+
+fn current_values(table: &TableState, row_id: &str) -> RowValues {
+    let row = table.rows.get(row_id);
+    table
+        .schema
+        .columns
+        .iter()
+        .map(|c| {
+            (
+                c.name.clone(),
+                row.and_then(|r| r.read_cell(&c.name)).map(|b| b.to_vec()),
+            )
+        })
+        .collect()
+}
+
+/// Would the table still satisfy every UNIQUE constraint if `changed` rows
+/// took these values (the rest keeping theirs)?
+fn check_unique(table: &TableState, changed: &[(String, RowValues)]) -> Result<(), PlanError> {
+    let constraints = table.schema.unique_constraints();
+    if constraints.is_empty() {
+        return Ok(());
+    }
+    let changed_ids: BTreeSet<&str> = changed.iter().map(|(id, _)| id.as_str()).collect();
+    let mut rows: Vec<RowValues> = table
+        .visible_rows()
+        .into_iter()
+        .filter(|(id, _)| !changed_ids.contains(id))
+        .map(|(id, _)| current_values(table, id))
+        .collect();
+    rows.extend(changed.iter().map(|(_, v)| v.clone()));
+
+    for cols in constraints {
+        let mut seen: BTreeSet<Vec<&[u8]>> = BTreeSet::new();
+        for row in &rows {
+            let key: Option<Vec<&[u8]>> = cols
+                .iter()
+                .map(|c| row.get(c).and_then(|v| v.as_deref()))
+                .collect();
+            if let Some(key) = key {
+                if !seen.insert(key) {
+                    return Err(PlanError::UniqueViolation(format!(
+                        "{}.{}",
+                        table.schema.name,
+                        cols.join(",")
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }

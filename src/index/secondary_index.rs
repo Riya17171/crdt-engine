@@ -62,15 +62,21 @@ impl SecondaryIndex {
         };
 
         for (row_id, row) in table.visible_rows() {
-            let pk_val = row.read_cell(&pk_col)
+            let pk_val = row
+                .read_cell(&pk_col)
                 .map(|b| String::from_utf8_lossy(b).to_string())
                 .unwrap_or_else(|| row_id.to_string());
 
-            let key_parts = self.indexed_columns.iter()
+            let key_parts = self
+                .indexed_columns
+                .iter()
                 .map(|col| row.read_cell(col).map(|b| b.to_vec()))
                 .collect();
 
-            let key = IndexKey { key_parts, pk_value: pk_val };
+            let key = IndexKey {
+                key_parts,
+                pk_value: pk_val,
+            };
             self.entries.insert(key, row_id.to_string());
         }
     }
@@ -86,22 +92,25 @@ impl SecondaryIndex {
     ) {
         // Remove old entry
         if let Some(old_parts) = old_key_parts {
-            let old_key = IndexKey { key_parts: old_parts, pk_value: pk_val.to_string() };
+            let old_key = IndexKey {
+                key_parts: old_parts,
+                pk_value: pk_val.to_string(),
+            };
             self.entries.remove(&old_key);
         }
         // Insert new entry
         if let Some(new_parts) = new_key_parts {
-            let new_key = IndexKey { key_parts: new_parts, pk_value: pk_val.to_string() };
+            let new_key = IndexKey {
+                key_parts: new_parts,
+                pk_value: pk_val.to_string(),
+            };
             self.entries.insert(new_key, row_id.to_string());
         }
     }
 
     /// Range scan: returns row_ids for entries where the leading index key starts with prefix.
     /// Results are in deterministic canonical order.
-    pub fn range_scan(
-        &self,
-        prefix: &[Option<Vec<u8>>],
-    ) -> Vec<&str> {
+    pub fn range_scan(&self, prefix: &[Option<Vec<u8>>]) -> Vec<&str> {
         let start = IndexKey {
             key_parts: prefix.to_vec(),
             pk_value: String::new(),
@@ -126,7 +135,9 @@ pub struct TableIndexManager {
 }
 
 impl TableIndexManager {
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self::default()
+    }
 
     pub fn add_index(&mut self, index: SecondaryIndex) {
         self.indexes.insert(index.index_name.clone(), index);
@@ -147,10 +158,15 @@ impl TableIndexManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crdt::{clocks::HlcTimestamp, merge::{TableSchema, ColumnDef, ColumnType}};
+    use crate::crdt::{
+        clocks::HlcTimestamp,
+        merge::{ColumnDef, ColumnType, TableSchema},
+    };
     use crate::storage::row_store::TableState;
 
-    fn ts(wall: u64, peer: &str) -> HlcTimestamp { HlcTimestamp::new(wall, 0, peer) }
+    fn ts(wall: u64, peer: &str) -> HlcTimestamp {
+        HlcTimestamp::new(wall, 0, peer)
+    }
     fn cell(col: &str, val: &str) -> (String, Option<Vec<u8>>) {
         (col.to_string(), Some(val.as_bytes().to_vec()))
     }
@@ -159,9 +175,30 @@ mod tests {
         TableSchema {
             name: "orders".into(),
             columns: vec![
-                ColumnDef { name: "id".into(), col_type: ColumnType::Text, not_null: true, default_value: None, primary_key: true, unique: false },
-                ColumnDef { name: "user_id".into(), col_type: ColumnType::Text, not_null: true, default_value: None, primary_key: false, unique: false },
-                ColumnDef { name: "status".into(), col_type: ColumnType::Text, not_null: true, default_value: None, primary_key: false, unique: false },
+                ColumnDef {
+                    name: "id".into(),
+                    col_type: ColumnType::Text,
+                    not_null: true,
+                    default_value: None,
+                    primary_key: true,
+                    unique: false,
+                },
+                ColumnDef {
+                    name: "user_id".into(),
+                    col_type: ColumnType::Text,
+                    not_null: true,
+                    default_value: None,
+                    primary_key: false,
+                    unique: false,
+                },
+                ColumnDef {
+                    name: "status".into(),
+                    col_type: ColumnType::Text,
+                    not_null: true,
+                    default_value: None,
+                    primary_key: false,
+                    unique: false,
+                },
             ],
             foreign_keys: vec![],
             indexes: vec![],
@@ -172,11 +209,36 @@ mod tests {
     #[test]
     fn rebuild_and_range_scan() {
         let mut table = TableState::new(make_schema());
-        table.insert_row("o1", &ts(100, "A"), vec![cell("id", "o1"), cell("user_id", "u1"), cell("status", "pending")]);
-        table.insert_row("o2", &ts(101, "A"), vec![cell("id", "o2"), cell("user_id", "u1"), cell("status", "shipped")]);
-        table.insert_row("o3", &ts(102, "A"), vec![cell("id", "o3"), cell("user_id", "u2"), cell("status", "pending")]);
+        table.insert_row(
+            "o1",
+            &ts(100, "A"),
+            vec![
+                cell("id", "o1"),
+                cell("user_id", "u1"),
+                cell("status", "pending"),
+            ],
+        );
+        table.insert_row(
+            "o2",
+            &ts(101, "A"),
+            vec![
+                cell("id", "o2"),
+                cell("user_id", "u1"),
+                cell("status", "shipped"),
+            ],
+        );
+        table.insert_row(
+            "o3",
+            &ts(102, "A"),
+            vec![
+                cell("id", "o3"),
+                cell("user_id", "u2"),
+                cell("status", "pending"),
+            ],
+        );
 
-        let mut idx = SecondaryIndex::new("orders_by_user", vec!["user_id".into(), "status".into()]);
+        let mut idx =
+            SecondaryIndex::new("orders_by_user", vec!["user_id".into(), "status".into()]);
         idx.rebuild_from(&table);
 
         let prefix = vec![Some(b"u1".to_vec())];
@@ -191,7 +253,15 @@ mod tests {
     #[test]
     fn rebuild_excludes_deleted_rows() {
         let mut table = TableState::new(make_schema());
-        table.insert_row("o1", &ts(100, "A"), vec![cell("id", "o1"), cell("user_id", "u1"), cell("status", "pending")]);
+        table.insert_row(
+            "o1",
+            &ts(100, "A"),
+            vec![
+                cell("id", "o1"),
+                cell("user_id", "u1"),
+                cell("status", "pending"),
+            ],
+        );
         table.delete_row("o1", &ts(200, "A"), false); // hard delete
 
         let mut idx = SecondaryIndex::new("orders_by_user", vec!["user_id".into()]);
@@ -206,11 +276,29 @@ mod tests {
         let mut table_a = TableState::new(make_schema());
         let mut table_b = TableState::new(make_schema());
 
-        table_a.insert_row("o1", &ts(100, "A"), vec![cell("id", "o1"), cell("user_id", "u1"), cell("status", "pending")]);
-        table_b.insert_row("o2", &ts(101, "B"), vec![cell("id", "o2"), cell("user_id", "u1"), cell("status", "shipped")]);
+        table_a.insert_row(
+            "o1",
+            &ts(100, "A"),
+            vec![
+                cell("id", "o1"),
+                cell("user_id", "u1"),
+                cell("status", "pending"),
+            ],
+        );
+        table_b.insert_row(
+            "o2",
+            &ts(101, "B"),
+            vec![
+                cell("id", "o2"),
+                cell("user_id", "u1"),
+                cell("status", "shipped"),
+            ],
+        );
 
-        let mut merged_ab = table_a.clone(); merged_ab.merge(&table_b);
-        let mut merged_ba = table_b.clone(); merged_ba.merge(&table_a);
+        let mut merged_ab = table_a.clone();
+        merged_ab.merge(&table_b);
+        let mut merged_ba = table_b.clone();
+        merged_ba.merge(&table_a);
 
         let mut idx_ab = SecondaryIndex::new("i", vec!["user_id".into()]);
         idx_ab.rebuild_from(&merged_ab);
@@ -218,7 +306,9 @@ mod tests {
         let mut idx_ba = SecondaryIndex::new("i", vec!["user_id".into()]);
         idx_ba.rebuild_from(&merged_ba);
 
-        assert_eq!(idx_ab.entries, idx_ba.entries,
-            "Index must be identical regardless of merge order");
+        assert_eq!(
+            idx_ab.entries, idx_ba.entries,
+            "Index must be identical regardless of merge order"
+        );
     }
 }

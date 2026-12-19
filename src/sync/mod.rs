@@ -1,3 +1,3 @@
-//! Sync module: anti-entropy protocol, Merkle reconciliation, cursors.
+//! Anti-entropy sync between peers.
 
 pub mod anti_entropy;

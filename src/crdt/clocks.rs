@@ -1,32 +1,34 @@
-//! Hybrid Logical Clock (HLC) and bounded version vectors.
+//! Hybrid Logical Clocks and version vectors.
 //!
-//! HLCs combine physical wall-clock time with a logical counter to produce
-//! causal timestamps that:
-//!   - are globally unique across peers
-//!   - preserve causality (if A → B then hlc(A) < hlc(B))
-//!   - remain bounded (no global vector growth)
-//!   - are totally ordered via (wall_ms, logical, peer_id)
+//! An HLC timestamp is `(wall_ms, logical, peer_id)`. Each peer's clock is
+//! strictly increasing, and it is advanced past every remote timestamp the peer
+//! receives (`observe`). That gives the property the rest of the engine leans
+//! on: **if a peer had seen operation A when it created operation B, then
+//! `hlc(A) < hlc(B)`**, even when the peers' wall clocks disagree.
 //!
-//! Invariant proof (monotonicity):
-//!   For any send/receive event, the resulting HLC is strictly greater than
-//!   any previously observed HLC on that peer. This is guaranteed by always
-//!   taking max(local, remote) before incrementing.
+//! A [`VersionVector`] maps each peer to the largest timestamp seen from it.
+//! Every operation carries the version vector of its writer (its *causal
+//! context*), which says exactly which earlier operations the writer had seen.
+//! This works because sync always transfers whole per-peer prefixes: if a peer
+//! has P's operation at time `t`, it has every earlier operation from P too.
 
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// A Hybrid Logical Clock timestamp.
-/// Total order: compare (wall_ms, logical, peer_id) lexicographically.
+/// A Hybrid Logical Clock timestamp, totally ordered by
+/// `(wall_ms, logical, peer_id)`. Unique per operation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct HlcTimestamp {
-    /// Wall-clock milliseconds since Unix epoch.
+    /// Wall-clock milliseconds since the Unix epoch (possibly pushed forward
+    /// by remote timestamps).
     pub wall_ms: u64,
-    /// Logical counter disambiguating same-millisecond events.
+    /// Counter that orders events within the same `wall_ms`.
     pub logical: u32,
-    /// The originating peer identifier (for total ordering).
+    /// The peer that created the timestamp.
     pub peer_id: String,
 }
 
@@ -39,13 +41,8 @@ impl HlcTimestamp {
         }
     }
 
-    /// Returns the "zero" / bottom timestamp.
-    pub fn zero(peer_id: impl Into<String>) -> Self {
-        Self {
-            wall_ms: 0,
-            logical: 0,
-            peer_id: peer_id.into(),
-        }
+    fn time(&self) -> (u64, u32) {
+        (self.wall_ms, self.logical)
     }
 }
 
@@ -70,81 +67,59 @@ impl std::fmt::Display for HlcTimestamp {
     }
 }
 
-/// HLC clock instance per peer.
+/// A per-peer HLC.
 ///
-/// Thread-safe via atomic wall_ms + logical tracking.
-/// The logical counter is a u32 which fits 4 billion events per millisecond —
-/// effectively unbounded in practice.
+/// `skew_ms` shifts this peer's physical clock. Tests use it to simulate
+/// machines whose clocks disagree; it is 0 in normal use.
 #[derive(Debug)]
 pub struct HlcClock {
     peer_id: String,
-    /// Internally track max_wall_ms and logical as a packed u64:
-    /// upper 32 bits = wall_ms (seconds), lower 32 bits = logical.
-    /// We store them separately for clarity.
-    max_wall_ms: AtomicU64,
-    max_logical: AtomicU64,
+    skew_ms: i64,
+    /// Last issued or observed `(wall_ms, logical)`.
+    last: Mutex<(u64, u32)>,
 }
 
 impl HlcClock {
     pub fn new(peer_id: impl Into<String>) -> Arc<Self> {
+        Self::with_skew(peer_id, 0)
+    }
+
+    pub fn with_skew(peer_id: impl Into<String>, skew_ms: i64) -> Arc<Self> {
         Arc::new(Self {
             peer_id: peer_id.into(),
-            max_wall_ms: AtomicU64::new(0),
-            max_logical: AtomicU64::new(0),
+            skew_ms,
+            last: Mutex::new((0, 0)),
         })
     }
 
-    fn now_wall_ms() -> u64 {
-        SystemTime::now()
+    fn physical_ms(&self) -> u64 {
+        let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64
+            .expect("system clock is before 1970")
+            .as_millis() as i64;
+        (now + self.skew_ms).max(0) as u64
     }
 
-    /// Generate a new HLC timestamp for a local event.
-    /// Guarantees: result > all previously generated timestamps on this peer.
+    /// Timestamp for a new local event: greater than every timestamp this
+    /// clock has issued or observed.
     pub fn tick(&self) -> HlcTimestamp {
-        let wall = Self::now_wall_ms();
-        let prev_wall = self.max_wall_ms.load(AtomicOrdering::Acquire);
-
-        let (new_wall, new_logical) = if wall > prev_wall {
-            // Physical clock advanced: reset logical counter
-            self.max_wall_ms.store(wall, AtomicOrdering::Release);
-            self.max_logical.store(0, AtomicOrdering::Release);
-            (wall, 0u32)
+        let physical = self.physical_ms();
+        let mut last = self.last.lock();
+        *last = if physical > last.0 {
+            (physical, 0)
         } else {
-            // Same or backwards clock: increment logical
-            let logical = self.max_logical.fetch_add(1, AtomicOrdering::AcqRel) + 1;
-            (prev_wall, logical as u32)
+            (last.0, last.1 + 1)
         };
-
-        HlcTimestamp::new(new_wall, new_logical, &self.peer_id)
+        HlcTimestamp::new(last.0, last.1, &self.peer_id)
     }
 
-    /// Receive a remote HLC timestamp and update local state.
-    /// Ensures our next tick() will be causally after the received event.
-    pub fn observe(&self, remote: &HlcTimestamp) -> HlcTimestamp {
-        let wall = Self::now_wall_ms();
-        let prev_wall = self.max_wall_ms.load(AtomicOrdering::Acquire);
-        let prev_logical = self.max_logical.load(AtomicOrdering::Acquire) as u32;
-
-        let max_wall = wall.max(prev_wall).max(remote.wall_ms);
-        let new_logical = if max_wall == prev_wall && max_wall == remote.wall_ms {
-            // All three agree: take max logical + 1
-            prev_logical.max(remote.logical) + 1
-        } else if max_wall == prev_wall {
-            prev_logical + 1
-        } else if max_wall == remote.wall_ms {
-            remote.logical + 1
-        } else {
-            0
-        };
-
-        self.max_wall_ms.store(max_wall, AtomicOrdering::Release);
-        self.max_logical
-            .store(new_logical as u64, AtomicOrdering::Release);
-
-        HlcTimestamp::new(max_wall, new_logical, &self.peer_id)
+    /// Advance past a remote timestamp so that later local events are ordered
+    /// after it. Must be called for every operation received from another peer.
+    pub fn observe(&self, remote: &HlcTimestamp) {
+        let mut last = self.last.lock();
+        if remote.time() > *last {
+            *last = remote.time();
+        }
     }
 
     pub fn peer_id(&self) -> &str {
@@ -152,14 +127,14 @@ impl HlcClock {
     }
 }
 
-/// A bounded version vector tracking per-peer causal frontiers.
+/// Maps each peer to the largest `(wall_ms, logical)` seen from it.
 ///
-/// Used for sync cursors and causal stability calculations.
-/// Bounded by O(number of known peers), which is typically small.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// Used as the causal context of an operation and as a sync frontier.
+/// `merge` is a component-wise max, so it is commutative, associative and
+/// idempotent.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub struct VersionVector {
-    /// Maps peer_id → max HLC (wall_ms, logical) seen from that peer.
-    pub entries: indexmap::IndexMap<String, (u64, u32)>,
+    pub entries: BTreeMap<String, (u64, u32)>,
 }
 
 impl VersionVector {
@@ -167,45 +142,39 @@ impl VersionVector {
         Self::default()
     }
 
-    /// Update the vector to reflect having seen `ts` from its originating peer.
+    /// Record that `ts` has been seen.
     pub fn observe(&mut self, ts: &HlcTimestamp) {
-        let entry = self
-            .entries
-            .entry(ts.peer_id.clone())
-            .or_insert((0, 0));
-        if (ts.wall_ms, ts.logical) > *entry {
-            *entry = (ts.wall_ms, ts.logical);
+        let entry = self.entries.entry(ts.peer_id.clone()).or_insert((0, 0));
+        if ts.time() > *entry {
+            *entry = ts.time();
         }
     }
 
-    /// Check if `ts` is causally dominated by this vector
-    /// (i.e., we have already seen this or a later event from ts.peer_id).
+    /// True if the event with timestamp `ts` is covered by this vector, i.e.
+    /// whoever holds this vector had seen it.
     pub fn dominates_ts(&self, ts: &HlcTimestamp) -> bool {
-        match self.entries.get(&ts.peer_id) {
-            Some(&(w, l)) => (w, l) >= (ts.wall_ms, ts.logical),
-            None => false,
-        }
+        self.entries
+            .get(&ts.peer_id)
+            .is_some_and(|&seen| seen >= ts.time())
     }
 
-    /// Merge two version vectors, taking component-wise max.
-    /// This operation is commutative, associative, and idempotent.
+    /// Component-wise max.
     pub fn merge(&mut self, other: &VersionVector) {
-        for (peer, &(w, l)) in &other.entries {
+        for (peer, &time) in &other.entries {
             let entry = self.entries.entry(peer.clone()).or_insert((0, 0));
-            if (w, l) > *entry {
-                *entry = (w, l);
+            if time > *entry {
+                *entry = time;
             }
         }
     }
 
-    /// Returns true if self ≤ other (self is causally dominated by other)
+    /// True if every component of `self` is <= the same component of `other`.
     pub fn dominated_by(&self, other: &VersionVector) -> bool {
-        self.entries.iter().all(|(peer, &(w, l))| {
+        self.entries.iter().all(|(peer, &time)| {
             other
                 .entries
                 .get(peer)
-                .map(|&(ow, ol)| (ow, ol) >= (w, l))
-                .unwrap_or(false)
+                .is_some_and(|&other_time| other_time >= time)
         })
     }
 }
@@ -215,49 +184,63 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hlc_monotonic_tick() {
+    fn tick_is_strictly_increasing() {
         let clock = HlcClock::new("A");
-        let t1 = clock.tick();
-        let t2 = clock.tick();
-        assert!(t2 >= t1, "HLC must be monotonically non-decreasing");
+        let mut prev = clock.tick();
+        for _ in 0..1000 {
+            let next = clock.tick();
+            assert!(next > prev, "HLC must be strictly increasing");
+            prev = next;
+        }
     }
 
     #[test]
-    fn hlc_total_order() {
+    fn total_order_breaks_ties_by_peer() {
         let t1 = HlcTimestamp::new(100, 0, "A");
         let t2 = HlcTimestamp::new(100, 0, "B");
         let t3 = HlcTimestamp::new(101, 0, "A");
-        assert!(t1 < t2, "Same wall+logical: peer_id breaks tie");
-        assert!(t1 < t3, "Higher wall wins");
+        assert!(t1 < t2, "same wall and logical: peer id breaks the tie");
+        assert!(t1 < t3, "higher wall wins");
     }
 
     #[test]
-    fn hlc_observe_advances_past_remote() {
+    fn observe_moves_clock_past_remote() {
         let clock = HlcClock::new("A");
-        let remote = HlcTimestamp::new(999_999_999, 42, "B");
-        let after = clock.observe(&remote);
-        let next = clock.tick();
-        assert!(next > after, "Next tick must be after observed remote ts");
+        let remote = HlcTimestamp::new(u64::MAX / 2, 42, "B");
+        clock.observe(&remote);
+        assert!(
+            clock.tick() > remote,
+            "next tick must be after the observed remote timestamp"
+        );
     }
 
     #[test]
-    fn version_vector_merge_idempotent() {
+    fn slow_clock_still_orders_after_what_it_saw() {
+        // B's wall clock is a minute behind A's. After B observes A's event,
+        // B's next event must still be ordered after it.
+        let a = HlcClock::with_skew("A", 0);
+        let b = HlcClock::with_skew("B", -60_000);
+        let from_a = a.tick();
+        b.observe(&from_a);
+        assert!(b.tick() > from_a);
+    }
+
+    #[test]
+    fn version_vector_merge_is_idempotent() {
         let mut vv1 = VersionVector::new();
         vv1.observe(&HlcTimestamp::new(10, 0, "A"));
         let vv2 = vv1.clone();
         vv1.merge(&vv2);
-        assert_eq!(vv1, vv2, "Merge with self must be idempotent");
+        assert_eq!(vv1, vv2);
     }
 
     #[test]
     fn version_vector_dominance() {
         let mut vv = VersionVector::new();
-        let ts = HlcTimestamp::new(100, 5, "A");
-        vv.observe(&ts);
-        assert!(vv.dominates_ts(&ts));
-        let earlier = HlcTimestamp::new(100, 4, "A");
-        assert!(vv.dominates_ts(&earlier));
-        let later = HlcTimestamp::new(100, 6, "A");
-        assert!(!vv.dominates_ts(&later));
+        vv.observe(&HlcTimestamp::new(100, 5, "A"));
+        assert!(vv.dominates_ts(&HlcTimestamp::new(100, 5, "A")));
+        assert!(vv.dominates_ts(&HlcTimestamp::new(100, 4, "A")));
+        assert!(!vv.dominates_ts(&HlcTimestamp::new(100, 6, "A")));
+        assert!(!vv.dominates_ts(&HlcTimestamp::new(1, 0, "B")));
     }
 }

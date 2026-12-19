@@ -1,182 +1,171 @@
-//! Append-only operation log with crash-safe durability.
+//! Append-only operation log: the source of truth.
 //!
-//! The op-log is the source of truth. Row state is a materialized view derived
-//! from replaying the op-log. This guarantees:
-//! - Crash recovery by replaying from log
-//! - Idempotent replay (operations carry HLCs; already-applied ops are skipped)
-//! - Deterministic state derivation from any suffix of the log
+//! The row store is a materialized view of this log, and the log is what
+//! peers exchange. Operations are identified by their HLC, so appending one
+//! that is already present is a no-op.
+//!
+//! `frontier` is the version vector of everything in the log. Because peers
+//! always exchange whole per-peer prefixes (see `crate::sync`), an
+//! operation from peer P with timestamp t is in the log if and only if
+//! `frontier[P] >= t`. That is what makes the frontier usable both as a sync
+//! cursor and as the causal context of new local operations.
 
+use crate::crdt::clocks::{HlcTimestamp, VersionVector};
 use crate::crdt::merge::CrdtOp;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::HashSet;
 
-/// A single entry in the operation log.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogEntry {
-    /// Monotonic sequence number within this peer (for cursor-based sync).
+    /// Position in this peer's log. Local only: peers order the same
+    /// operations differently.
     pub seq: u64,
-    /// The CRDT operation.
     pub op: CrdtOp,
-    /// Blake3 hash of the previous log entry (chain integrity).
+    /// BLAKE3 hash of the previous entry, chaining the local log.
     pub prev_hash: [u8; 32],
 }
 
 impl LogEntry {
     pub fn hash(&self) -> [u8; 32] {
-        let encoded = bincode::serialize(self).unwrap_or_default();
+        let encoded = bincode::serialize(self).expect("log entries always serialize");
         *blake3::hash(&encoded).as_bytes()
     }
 }
 
-/// In-memory append-only operation log.
-///
-/// In production this would be backed by a memory-mapped file or RocksDB WAL.
-/// For WASM environments it would use IndexedDB.
-/// The trait `OpLogBackend` below allows swapping backends.
 #[derive(Debug, Default)]
 pub struct OpLog {
     entries: Vec<LogEntry>,
-    /// Index: (table, row_id) → list of seq numbers touching that row
-    row_index: BTreeMap<(String, String), Vec<u64>>,
-    /// Index: peer_id → max seq seen (for sync cursors)
-    peer_frontier: BTreeMap<String, u64>,
+    ids: HashSet<HlcTimestamp>,
+    frontier: VersionVector,
 }
 
 impl OpLog {
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self::default()
+    }
 
-    /// Append an operation. Returns the assigned sequence number.
-    /// Idempotent: if an op with this HLC was already applied, skip it.
-    pub fn append(&mut self, op: CrdtOp) -> u64 {
-        let hlc = op.hlc().clone();
-
-        // Idempotency check: skip if we already have this exact op (by full op equality).
-        // NOTE: We cannot use just HLC because two different ops (e.g., InsertRow and ReserveUnique)
-        // may share the same HLC timestamp when emitted atomically by the planner.
-        let already_applied = self.entries.iter().any(|e| e.op == op);
-        if already_applied {
-            return self.entries.len() as u64 - 1;
+    /// Append an operation unless it is already present. Returns whether it
+    /// was new.
+    pub fn append(&mut self, op: CrdtOp) -> bool {
+        if !self.ids.insert(op.hlc().clone()) {
+            return false;
         }
+        self.frontier.observe(op.hlc());
+        let prev_hash = self.entries.last().map(|e| e.hash()).unwrap_or([0u8; 32]);
+        self.entries.push(LogEntry {
+            seq: self.entries.len() as u64,
+            op,
+            prev_hash,
+        });
+        true
+    }
 
+    pub fn contains(&self, id: &HlcTimestamp) -> bool {
+        self.ids.contains(id)
+    }
 
-        let seq = self.entries.len() as u64;
-        let prev_hash = self
+    /// Version vector of every operation in the log.
+    pub fn frontier(&self) -> &VersionVector {
+        &self.frontier
+    }
+
+    /// Operations a peer whose frontier is `remote` does not have, sorted by
+    /// HLC. Sorting keeps every per-peer prefix intact even if the receiver
+    /// only manages to store part of the batch.
+    pub fn missing_from(&self, remote: &VersionVector) -> Vec<CrdtOp> {
+        let mut ops: Vec<CrdtOp> = self
             .entries
-            .last()
-            .map(|e| e.hash())
-            .unwrap_or([0u8; 32]);
-
-        // Update row index
-        let table = op.table().to_string();
-        let row_id = Self::row_id_from_op(&op);
-        if let Some(rid) = row_id {
-            self.row_index
-                .entry((table, rid))
-                .or_default()
-                .push(seq);
-        }
-
-        // Update peer frontier
-        let peer = hlc.peer_id.clone();
-        let entry = self.peer_frontier.entry(peer).or_insert(0);
-        if seq > *entry { *entry = seq; }
-
-        self.entries.push(LogEntry { seq, op, prev_hash });
-        seq
-    }
-
-    /// Returns all ops since the given sequence number (exclusive).
-    /// Used for cursor-based incremental sync.
-    pub fn since(&self, cursor: u64) -> Vec<&LogEntry> {
-        self.entries
             .iter()
-            .filter(|e| e.seq > cursor)
-            .collect()
+            .filter(|e| !remote.dominates_ts(e.op.hlc()))
+            .map(|e| e.op.clone())
+            .collect();
+        ops.sort_by(|a, b| a.hlc().cmp(b.hlc()));
+        ops
     }
 
-    /// Returns all ops for a specific (table, row_id) pair.
-    pub fn ops_for_row(&self, table: &str, row_id: &str) -> Vec<&LogEntry> {
-        let key = (table.to_string(), row_id.to_string());
-        self.row_index
-            .get(&key)
-            .map(|seqs| {
-                seqs.iter()
-                    .filter_map(|&seq| self.entries.get(seq as usize))
-                    .collect()
-            })
-            .unwrap_or_default()
+    pub fn len(&self) -> usize {
+        self.entries.len()
     }
 
-    /// Total number of entries.
-    pub fn len(&self) -> usize { self.entries.len() }
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
 
-    /// Iterate all entries in order.
     pub fn iter(&self) -> impl Iterator<Item = &LogEntry> {
         self.entries.iter()
     }
 
-    /// The current max sequence number (sync cursor).
-    pub fn max_seq(&self) -> u64 {
-        self.entries.len().saturating_sub(1) as u64
-    }
-
-    /// Compact: remove entries that are causally dominated and no longer needed
-    /// for snapshot reconstruction. Only safe after all peers have ACKed.
-    /// Returns number of entries compacted.
-    pub fn compact_before(&mut self, safe_seq: u64) -> usize {
-        // In a full implementation, we would snapshot state up to safe_seq
-        // and truncate the log. For now, we retain all entries.
-        // TODO: implement snapshot checkpointing before truncation
-        let _ = safe_seq;
-        0
-    }
-
-    fn row_id_from_op(op: &CrdtOp) -> Option<String> {
-        match op {
-            CrdtOp::InsertRow { row_id, .. } => Some(row_id.clone()),
-            CrdtOp::UpdateCells { row_id, .. } => Some(row_id.clone()),
-            CrdtOp::DeleteRow { row_id, .. } => Some(row_id.clone()),
-            CrdtOp::ReserveUnique { row_id, .. } => Some(row_id.clone()),
-            CrdtOp::CreateTable { .. } => None,
+    /// Check the hash chain. Returns the seq of the first broken link.
+    pub fn verify_chain(&self) -> Result<(), u64> {
+        let mut prev = [0u8; 32];
+        for e in &self.entries {
+            if e.prev_hash != prev {
+                return Err(e.seq);
+            }
+            prev = e.hash();
         }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crdt::{clocks::HlcTimestamp, merge::CrdtOp};
 
-    fn insert_op(table: &str, row_id: &str, wall: u64, peer: &str) -> CrdtOp {
+    fn insert_op(row_id: &str, wall: u64, peer: &str) -> CrdtOp {
         CrdtOp::InsertRow {
-            table: table.to_string(),
+            table: "t".to_string(),
             row_id: row_id.to_string(),
             hlc: HlcTimestamp::new(wall, 0, peer),
+            ctx: VersionVector::new(),
             cells: vec![],
         }
     }
 
     #[test]
-    fn append_and_cursor() {
+    fn append_is_idempotent() {
         let mut log = OpLog::new();
-        log.append(insert_op("users", "u1", 100, "A"));
-        log.append(insert_op("users", "u2", 101, "A"));
-        log.append(insert_op("users", "u3", 102, "B"));
-
-        let since_0: Vec<_> = log.since(0).iter().map(|e| e.seq).collect();
-        assert_eq!(since_0, vec![1, 2]);
-
-        let since_neg: Vec<_> = log.since(u64::MAX).into_iter().collect();
-        assert!(since_neg.is_empty());
+        assert!(log.append(insert_op("r1", 100, "A")));
+        assert!(!log.append(insert_op("r1", 100, "A")));
+        assert_eq!(log.len(), 1);
     }
 
     #[test]
-    fn log_integrity_chain() {
+    fn missing_from_uses_the_frontier() {
         let mut log = OpLog::new();
-        log.append(insert_op("t", "r1", 100, "A"));
-        log.append(insert_op("t", "r2", 101, "A"));
-        let e1 = &log.entries[0];
-        let e2 = &log.entries[1];
-        assert_eq!(e2.prev_hash, e1.hash(), "Log entries must chain correctly");
+        log.append(insert_op("r1", 100, "A"));
+        log.append(insert_op("r2", 101, "A"));
+        log.append(insert_op("r3", 50, "B"));
+
+        let mut remote = VersionVector::new();
+        remote.observe(&HlcTimestamp::new(100, 0, "A"));
+        let missing: Vec<_> = log
+            .missing_from(&remote)
+            .iter()
+            .map(|o| o.hlc().clone())
+            .collect();
+        assert_eq!(
+            missing,
+            vec![
+                HlcTimestamp::new(50, 0, "B"),
+                HlcTimestamp::new(101, 0, "A")
+            ],
+            "everything not covered, sorted by HLC"
+        );
+        assert_eq!(
+            log.missing_from(&VersionVector::new()).len(),
+            3,
+            "a fresh peer gets everything"
+        );
+    }
+
+    #[test]
+    fn hash_chain_links_entries() {
+        let mut log = OpLog::new();
+        log.append(insert_op("r1", 100, "A"));
+        log.append(insert_op("r2", 101, "A"));
+        assert_eq!(log.verify_chain(), Ok(()));
+        log.entries[0].op = insert_op("tampered", 100, "A");
+        assert_eq!(log.verify_chain(), Err(1));
     }
 }
