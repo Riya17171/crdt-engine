@@ -1,244 +1,197 @@
-//! Observed-Remove Map (OR-Map) for row membership.
+//! Observed-remove map (OR-Map) for row membership, with add-wins semantics.
 //!
-//! An OR-Map supports concurrent insert and delete with deterministic semantics:
-//! - Each insertion is tagged with a unique token (HLC + peer_id)
-//! - A delete removes specific observed tokens
-//! - "Add wins" if a concurrent insert is not yet observed by the deleter
+//! Each insert of a row adds a token (the insert's HLC). A delete carries its
+//! writer's causal context and removes exactly the tokens that context
+//! covers, i.e. the inserts the deleter had seen. An insert the deleter had
+//! not seen is concurrent with the delete, keeps its token, and the row stays
+//! (add-wins).
 //!
-//! This is the standard "add-wins" OR-Set semantics extended to a map.
-//!
-//! ## CRDT Invariants
-//! - **Commutativity**: union of entries + intersection of removes is symmetric
-//! - **Associativity**: set-union operations are associative
-//! - **Idempotence**: re-adding/removing same-token entry is a no-op
+//! Each entry keeps the union of every delete context it has absorbed, so the
+//! result does not depend on arrival order and `merge` is a join.
 
-use crate::crdt::clocks::HlcTimestamp;
+use crate::crdt::clocks::{HlcTimestamp, VersionVector};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// A token uniquely identifying one "insertion" of a row.
-/// Format: (wall_ms, logical, peer_id)
-pub type Token = (u64, u32, String);
-
-fn token(hlc: &HlcTimestamp) -> Token {
-    (hlc.wall_ms, hlc.logical, hlc.peer_id.clone())
-}
-
-/// The state of a row in the OR-Map.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RowState {
-    /// Row is alive with its insertion token set.
-    Alive(BTreeSet<Token>),
-    /// Row is tombstoned (for FK policy compliance).
-    Tombstoned {
-        tokens: BTreeSet<Token>,
-        deleted_at: HlcTimestamp,
-    },
-}
-
-impl RowState {
-    pub fn is_alive(&self) -> bool {
-        matches!(self, RowState::Alive(t) if !t.is_empty())
-    }
-
-    pub fn is_tombstoned(&self) -> bool {
-        matches!(self, RowState::Tombstoned { .. })
-    }
-
-    pub fn tokens(&self) -> &BTreeSet<Token> {
-        match self {
-            RowState::Alive(t) => t,
-            RowState::Tombstoned { tokens, .. } => tokens,
-        }
-    }
-}
-
-/// OR-Map: maps row IDs to their CRDT membership state.
-///
-/// Each entry carries:
-/// - A set of live insertion tokens (add-wins semantics)
-/// - A set of remove tokens (observed tokens at delete time)
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct OrMap {
-    /// row_id → (live_tokens, removed_tokens, optional tombstone_ts)
-    pub rows: BTreeMap<String, OrMapEntry>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct OrMapEntry {
-    /// Tokens for live insertions of this row
-    pub live: BTreeSet<Token>,
-    /// Tokens that have been observed-removed
-    pub removed: BTreeSet<Token>,
-    /// If tombstoned, the HLC of the delete operation
-    pub tombstone_ts: Option<HlcTimestamp>,
+    /// Tokens of every insert seen for this row.
+    pub tokens: BTreeSet<HlcTimestamp>,
+    /// Union of the contexts of every delete of this row.
+    pub removed: VersionVector,
+    /// Some delete asked to keep the row as an FK tombstone.
+    pub fk_tombstone: bool,
 }
 
 impl OrMapEntry {
-    /// A row is "live" if live \ removed is non-empty
+    /// Tokens not removed by any delete.
+    pub fn live_tokens(&self) -> impl Iterator<Item = &HlcTimestamp> {
+        self.tokens.iter().filter(|t| !self.removed.dominates_ts(t))
+    }
+
+    /// The row exists: at least one insert has not been deleted.
     pub fn is_live(&self) -> bool {
-        self.live.difference(&self.removed).next().is_some()
+        self.live_tokens().next().is_some()
     }
 
+    /// Deleted, but kept so foreign keys can still reference it.
     pub fn is_tombstoned(&self) -> bool {
-        self.tombstone_ts.is_some()
+        self.fk_tombstone && !self.is_live()
     }
 
-    /// Visible to normal SELECT: live and not tombstoned
-    pub fn is_visible(&self) -> bool {
-        self.is_live() && !self.is_tombstoned()
+    /// Context of a local deleter that has seen every insert of this row.
+    pub fn local_context(&self) -> VersionVector {
+        let mut ctx = self.removed.clone();
+        for t in &self.tokens {
+            ctx.observe(t);
+        }
+        ctx
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct OrMap {
+    pub rows: BTreeMap<String, OrMapEntry>,
+}
+
 impl OrMap {
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self::default()
+    }
 
-    /// Insert a row with a given HLC token.
     pub fn insert(&mut self, row_id: &str, hlc: &HlcTimestamp) {
+        self.rows
+            .entry(row_id.to_string())
+            .or_default()
+            .tokens
+            .insert(hlc.clone());
+    }
+
+    /// Delete the inserts covered by `ctx`. Creates the entry if needed, so a
+    /// delete that arrives before its insert still takes effect.
+    pub fn delete(&mut self, row_id: &str, ctx: &VersionVector, fk_tombstone: bool) {
         let entry = self.rows.entry(row_id.to_string()).or_default();
-        entry.live.insert(token(hlc));
-        // Inserting clears tombstone (resurrection)
-        entry.tombstone_ts = None;
+        entry.removed.merge(ctx);
+        entry.fk_tombstone |= fk_tombstone;
     }
 
-    /// Delete a row: move all currently-live tokens to removed.
-    /// If fk_tombstone is true, mark as tombstoned rather than fully removing.
-    pub fn delete(&mut self, row_id: &str, hlc: &HlcTimestamp, fk_tombstone: bool) {
-        if let Some(entry) = self.rows.get_mut(row_id) {
-            // Observed-remove: remove all currently-live tokens
-            for t in entry.live.clone() {
-                entry.removed.insert(t);
-            }
-            if fk_tombstone {
-                entry.tombstone_ts = Some(hlc.clone());
-            }
-        }
-    }
-
-    /// Merge two OR-Maps.
-    /// Union live sets, union removed sets, take max tombstone.
-    /// CRDT merge: commutative, associative, idempotent.
+    /// State-based merge.
     pub fn merge(&mut self, other: &OrMap) {
         for (row_id, other_entry) in &other.rows {
             let entry = self.rows.entry(row_id.clone()).or_default();
-
-            // Union live tokens
-            for t in &other_entry.live {
-                entry.live.insert(t.clone());
-            }
-            // Union removed tokens
-            for t in &other_entry.removed {
-                entry.removed.insert(t.clone());
-            }
-            // Take the "later" tombstone
-            match (&entry.tombstone_ts, &other_entry.tombstone_ts) {
-                (None, Some(ts)) => entry.tombstone_ts = Some(ts.clone()),
-                (Some(a), Some(b)) if b > a => entry.tombstone_ts = Some(b.clone()),
-                _ => {}
-            }
+            entry.tokens.extend(other_entry.tokens.iter().cloned());
+            entry.removed.merge(&other_entry.removed);
+            entry.fk_tombstone |= other_entry.fk_tombstone;
         }
     }
 
-    /// Check if a row is visible for normal SELECT queries.
-    pub fn is_visible(&self, row_id: &str) -> bool {
-        self.rows.get(row_id).map(|e| e.is_visible()).unwrap_or(false)
+    pub fn is_live(&self, row_id: &str) -> bool {
+        self.rows.get(row_id).is_some_and(|e| e.is_live())
     }
 
-    /// Check if a row exists in any form (alive or tombstoned) — for FK validation.
+    /// The row exists, or is a tombstone, so a foreign key may point at it.
     pub fn exists_for_fk(&self, row_id: &str) -> bool {
-        self.rows.get(row_id).map(|e| e.is_live() || e.is_tombstoned()).unwrap_or(false)
+        self.rows
+            .get(row_id)
+            .is_some_and(|e| e.is_live() || e.is_tombstoned())
     }
 
-    /// List all visible (live, non-tombstoned) row IDs in sorted order.
-    pub fn visible_rows(&self) -> Vec<&str> {
-        let mut ids: Vec<&str> = self
-            .rows
+    /// Ids of live rows, sorted.
+    pub fn live_rows(&self) -> impl Iterator<Item = &str> {
+        self.rows
             .iter()
-            .filter(|(_, e)| e.is_visible())
+            .filter(|(_, e)| e.is_live())
             .map(|(id, _)| id.as_str())
-            .collect();
-        ids.sort();
-        ids
-    }
-
-    /// List ALL rows including tombstoned (for snapshot hashing and FK checks).
-    pub fn all_rows(&self) -> Vec<(&str, &OrMapEntry)> {
-        self.rows.iter().map(|(id, e)| (id.as_str(), e)).collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crdt::merge::CrdtMerge;
 
     fn ts(wall: u64, peer: &str) -> HlcTimestamp {
         HlcTimestamp::new(wall, 0, peer)
     }
+    fn ctx(seen: &[&HlcTimestamp]) -> VersionVector {
+        let mut vv = VersionVector::new();
+        for t in seen {
+            vv.observe(t);
+        }
+        vv
+    }
 
     #[test]
-    fn insert_and_visible() {
+    fn delete_removes_what_the_deleter_saw() {
         let mut m = OrMap::new();
-        m.insert("r1", &ts(100, "A"));
-        assert!(m.is_visible("r1"));
+        let t1 = ts(100, "A");
+        m.insert("r1", &t1);
+        m.delete("r1", &ctx(&[&t1]), false);
+        assert!(!m.is_live("r1"));
+        assert!(!m.exists_for_fk("r1"));
     }
 
     #[test]
-    fn delete_makes_invisible() {
+    fn tombstone_is_dead_but_fk_valid() {
         let mut m = OrMap::new();
-        m.insert("r1", &ts(100, "A"));
-        m.delete("r1", &ts(200, "A"), false);
-        assert!(!m.is_visible("r1"));
+        let t1 = ts(100, "A");
+        m.insert("r1", &t1);
+        m.delete("r1", &ctx(&[&t1]), true);
+        assert!(!m.is_live("r1"));
+        assert!(m.exists_for_fk("r1"));
     }
 
     #[test]
-    fn tombstone_invisible_but_fk_valid() {
-        let mut m = OrMap::new();
-        m.insert("r1", &ts(100, "A"));
-        m.delete("r1", &ts(200, "A"), true);
-        assert!(!m.is_visible("r1"), "Tombstoned row not visible to SELECT");
-        assert!(m.exists_for_fk("r1"), "Tombstoned row valid for FK");
-    }
-
-    #[test]
-    fn concurrent_insert_add_wins() {
-        // A inserts r1, B deletes r1 concurrently (B hasn't seen A's insert token)
-        let mut map_a = OrMap::new();
-        let mut map_b = OrMap::new();
-
-        map_a.insert("r1", &ts(100, "A")); // A inserts
-
-        // B's delete only removes tokens B has seen (none from A yet)
-        map_b.insert("r1", &ts(100, "A")); // B synced then
-        map_b.delete("r1", &ts(101, "B"), false);
-
-        // A later inserts with a new token (concurrent with B's delete)
-        map_a.insert("r1", &ts(102, "A"));
-
-        // Merge
-        map_a.merge(&map_b);
-
-        // A's second insert token (102, "A") is NOT in B's removed set — add wins
-        assert!(map_a.is_visible("r1"), "Add-wins: concurrent insert survives delete");
-    }
-
-    #[test]
-    fn merge_commutative() {
+    fn concurrent_insert_wins_over_delete() {
+        // Both peers have r1@100. A deletes it. B, not having seen the delete,
+        // re-inserts r1 with a new token. The re-insert survives the merge even
+        // though B's wall clock is behind A's.
+        let t1 = ts(100, "A");
         let mut a = OrMap::new();
-        let mut b = OrMap::new();
-        a.insert("r1", &ts(100, "A"));
-        b.delete("r1", &ts(200, "B"), false);
+        a.insert("r1", &t1);
+        let mut b = a.clone();
 
-        let mut ab = a.clone(); ab.merge(&b);
-        let mut ba = b.clone(); ba.merge(&a);
-        assert_eq!(ab, ba);
+        a.delete("r1", &ctx(&[&t1]), true);
+        b.insert("r1", &ts(50, "B"));
+
+        let merged = a.merged(&b);
+        assert!(
+            merged.is_live("r1"),
+            "add-wins: a concurrent insert survives"
+        );
+        assert_eq!(merged, b.merged(&a));
     }
 
     #[test]
-    fn merge_idempotent() {
+    fn resurrection_after_delete() {
+        let t1 = ts(100, "A");
         let mut m = OrMap::new();
-        m.insert("r1", &ts(100, "A"));
-        let orig = m.clone();
-        m.merge(&orig);
-        assert_eq!(m, orig);
+        m.insert("r1", &t1);
+        m.delete("r1", &ctx(&[&t1]), true);
+        m.insert("r1", &ts(300, "A"));
+        assert!(m.is_live("r1"));
+        assert!(!m.rows["r1"].is_tombstoned());
+    }
+
+    #[test]
+    fn delete_arriving_before_its_insert() {
+        let t1 = ts(100, "A");
+        let mut m = OrMap::new();
+        m.delete("r1", &ctx(&[&t1]), false);
+        m.insert("r1", &t1);
+        assert!(!m.is_live("r1"));
+    }
+
+    #[test]
+    fn merge_is_commutative_and_idempotent() {
+        let t1 = ts(100, "A");
+        let mut a = OrMap::new();
+        a.insert("r1", &t1);
+        let mut b = OrMap::new();
+        b.delete("r1", &ctx(&[&t1]), false);
+        b.insert("r2", &ts(5, "B"));
+
+        assert_eq!(a.merged(&b), b.merged(&a));
+        assert_eq!(a.merged(&a), a);
     }
 }

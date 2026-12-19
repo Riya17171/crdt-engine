@@ -4,15 +4,11 @@ version = "0.1.0"
 edition = "2021"
 description = "A CRDT-native distributed relational database engine"
 license = "MIT"
-repository = "https://github.com/crdtdb/crdtdb"
+repository = "https://github.com/Riya17171/crdt-engine"
 
 [[bin]]
 name = "crdtdb-daemon"
 path = "src/bin/daemon.rs"
-
-[[bin]]
-name = "dashboard-server"
-path = "src/bin/dashboard_server.rs"
 
 [[example]]
 name = "demo"
@@ -38,21 +34,15 @@ blake3 = "1"
 sqlparser = "0.44"
 
 # HTTP daemon
-axum = { version = "0.7", features = ["json", "ws"] }
-tower = "0.4"
-tower-http = { version = "0.5", features = ["trace", "cors"] }
-futures = "0.3"
+axum = { version = "0.7", features = ["json"] }
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
 
 # Utilities
-uuid = { version = "1", features = ["v4"] }
-chrono = { version = "0.4", features = ["serde"] }
 thiserror = "1"
-anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rand = "0.8"
 hex = "0.4"
-indexmap = { version = "2", features = ["serde"] }
 parking_lot = "0.12"
 
 [dev-dependencies]

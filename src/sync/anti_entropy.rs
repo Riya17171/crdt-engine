@@ -1,300 +1,103 @@
-//! Anti-entropy sync protocol: bidirectional, cursor-based, resumable.
+//! Anti-entropy: how two peers bring each other up to date.
 //!
-//! ## Protocol Design
+//! 1. Each side sends its frontier (the version vector of its log).
+//! 2. Each side answers with the operations the other's frontier does not
+//!    cover, sorted by HLC.
+//! 3. Each side appends what it receives and applies it.
 //!
-//! Pairwise anti-entropy sync between peers A and B:
+//! A peer sends every operation it has, not only its own, so updates also
+//! travel through intermediate peers (A → B → C) with no central server.
 //!
-//! 1. **Exchange cursors**: Each peer sends its current `SyncCursor` (max seq seen
-//!    from each peer it knows about).
-//! 2. **Compute delta**: Each peer computes which ops the other hasn't seen yet.
-//! 3. **Exchange deltas**: Bidirectional delta exchange.
-//! 4. **Apply**: Each peer applies received ops to its own state.
-//! 5. **Update cursor**: Each peer updates its cursor to reflect the new state.
+//! Why this is safe on a bad network:
+//! - **Duplicates**: operations are identified by HLC, and appending one twice
+//!   is a no-op.
+//! - **Reordering**: the CRDTs give the same state for any arrival order.
+//! - **Lost or cut-off messages**: a batch is sorted by HLC, so any prefix of
+//!   it still leaves every per-peer prefix intact, and the frontier stays an
+//!   exact description of what the log holds. The next round resends the rest.
+//! - **Partitions**: peers keep working alone and catch up when they reconnect.
 //!
-//! ## Network Adversary Resilience
-//! - **Duplicate delivery**: Ops are idempotent at the log level (checked by HLC)
-//! - **Out-of-order delivery**: Ops have HLCs; order of application doesn't affect
-//!   final CRDT state (commutativity property)
-//! - **Lost messages**: Cursor-based resumption allows retrying from last known position
-//! - **Partitions**: Peers sync when they reconnect; no global coordination needed
-//!
-//! ## Merkle Reconciliation
-//! For large datasets, we include a lightweight Merkle digest to quickly identify
-//! which seq-ranges need syncing without transferring all ops.
+//! Cost: frontiers are O(number of peers). Choosing the operations to send is
+//! a scan of the sender's log, which is fine at this project's scale. A real
+//! deployment would index the log by (peer, HLC).
 
+use crate::crdt::clocks::VersionVector;
 use crate::crdt::merge::CrdtOp;
 use crate::storage::op_log::OpLog;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
-/// A sync cursor tracking how much of each peer's log has been received.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SyncCursor {
-    /// peer_id → max seq received from that peer
-    pub frontier: BTreeMap<String, u64>,
-}
-
-impl SyncCursor {
-    pub fn new() -> Self { Self::default() }
-
-    pub fn observe(&mut self, peer_id: &str, seq: u64) {
-        let entry = self.frontier.entry(peer_id.to_string()).or_insert(0);
-        if seq > *entry { *entry = seq; }
-    }
-
-    pub fn max_seq_for(&self, peer_id: &str) -> u64 {
-        self.frontier.get(peer_id).copied().unwrap_or(0)
-    }
-}
-
-/// A delta: the set of ops to send from one peer to another.
+/// Body of a pull request: "here is what I have".
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SyncDelta {
-    /// Source peer that generated these ops
-    pub source_peer: String,
-    /// The ops to deliver (in log order)
+pub struct PullRequest {
+    pub frontier: VersionVector,
+}
+
+/// Answer to a pull, and body of a push: operations the other side lacks.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpBatch {
     pub ops: Vec<CrdtOp>,
-    /// The new cursor position after these ops
-    pub new_cursor: SyncCursor,
 }
 
-/// Compute the delta that `local_log` should send to a peer with `remote_cursor`.
-///
-/// Returns only ops from `local_log` that the remote hasn't seen yet.
-pub fn compute_delta(
-    local_peer_id: &str,
-    local_log: &OpLog,
-    remote_cursor: &SyncCursor,
-) -> SyncDelta {
-    let remote_max_seq = remote_cursor.max_seq_for(local_peer_id);
-
-    // Only send ops that originated from our peer and that the remote hasn't seen
-    let ops: Vec<CrdtOp> = local_log
-        .since(remote_max_seq)
-        .iter()
-        .filter(|e| e.op.hlc().peer_id == local_peer_id)
-        .map(|e| e.op.clone())
-        .collect();
-
-    let mut new_cursor = remote_cursor.clone();
-    if let Some(last_seq) = local_log.iter()
-        .filter(|e| e.op.hlc().peer_id == local_peer_id)
-        .map(|e| e.seq)
-        .last()
-    {
-        new_cursor.observe(local_peer_id, last_seq);
-    }
-
-    SyncDelta {
-        source_peer: local_peer_id.to_string(),
-        ops,
-        new_cursor,
-    }
+/// Compute both directions of an exchange between two logs:
+/// `(ops a is missing, ops b is missing)`.
+pub fn exchange(a: &OpLog, b: &OpLog) -> (Vec<CrdtOp>, Vec<CrdtOp>) {
+    (b.missing_from(a.frontier()), a.missing_from(b.frontier()))
 }
-
-/// Apply a received delta to a local op-log.
-///
-/// Idempotent: duplicate ops are skipped by the op-log's idempotency check.
-/// Order-safe: CRDT ops commute, so arrival order doesn't matter.
-pub fn apply_delta(local_log: &mut OpLog, delta: &SyncDelta) -> Vec<CrdtOp> {
-    let mut applied = Vec::new();
-    for op in &delta.ops {
-        let _seq = local_log.append(op.clone());
-        applied.push(op.clone());
-    }
-    applied
-}
-
-/// A lightweight Merkle digest of the op-log for efficient reconciliation.
-///
-/// The digest divides the op-log into fixed-size buckets and hashes each bucket.
-/// Two peers can compare digests to quickly find divergent ranges.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct MerkleDigest {
-    /// Bucket size (number of ops per bucket)
-    pub bucket_size: u64,
-    /// Bucket index → BLAKE3 hash of ops in that bucket
-    pub buckets: BTreeMap<u64, [u8; 32]>,
-    /// Total op count
-    pub total_ops: u64,
-}
-
-impl MerkleDigest {
-    pub fn build(log: &OpLog, bucket_size: u64) -> Self {
-        let mut buckets: BTreeMap<u64, blake3::Hasher> = BTreeMap::new();
-        let total_ops = log.len() as u64;
-
-        for entry in log.iter() {
-            let bucket = entry.seq / bucket_size;
-            let hasher = buckets.entry(bucket).or_insert_with(blake3::Hasher::new);
-            let encoded = bincode::serialize(&entry.op).unwrap_or_default();
-            hasher.update(&encoded);
-        }
-
-        let buckets = buckets
-            .into_iter()
-            .map(|(k, h)| (k, *h.finalize().as_bytes()))
-            .collect();
-
-        Self { bucket_size, buckets, total_ops }
-    }
-
-    /// Find bucket indices where the two digests differ.
-    pub fn diff_buckets(&self, other: &MerkleDigest) -> Vec<u64> {
-        let all_buckets: std::collections::BTreeSet<u64> = self.buckets.keys()
-            .chain(other.buckets.keys())
-            .copied()
-            .collect();
-
-        all_buckets
-            .into_iter()
-            .filter(|b| self.buckets.get(b) != other.buckets.get(b))
-            .collect()
-    }
-
-    /// Get the seq range for a bucket.
-    pub fn bucket_range(&self, bucket: u64) -> (u64, u64) {
-        let start = bucket * self.bucket_size;
-        let end = start + self.bucket_size - 1;
-        (start, end)
-    }
-}
-
-/// Full bidirectional sync session between two peers (in-process).
-///
-/// Each peer sends ALL ops the other hasn't seen yet (identified by HLC fingerprint).
-/// This ensures ops are fully relayed even through intermediaries.
-pub fn sync_peers(
-    peer_a_log: &mut OpLog,
-    peer_b_log: &mut OpLog,
-    peer_a_id: &str,
-    peer_b_id: &str,
-    cursor_a: &mut SyncCursor,
-    cursor_b: &mut SyncCursor,
-) -> (usize, usize) {
-    // Compute the set of HLC fingerprints each peer already has
-    let a_fingerprints: std::collections::BTreeSet<(u64, u32, String)> = peer_a_log
-        .iter()
-        .map(|e| (e.op.hlc().wall_ms, e.op.hlc().logical, e.op.hlc().peer_id.clone()))
-        .collect();
-    let b_fingerprints: std::collections::BTreeSet<(u64, u32, String)> = peer_b_log
-        .iter()
-        .map(|e| (e.op.hlc().wall_ms, e.op.hlc().logical, e.op.hlc().peer_id.clone()))
-        .collect();
-
-    // A sends to B: ops A has that B doesn't
-    let ops_for_b: Vec<CrdtOp> = peer_a_log
-        .iter()
-        .filter(|e| {
-            let fp = (e.op.hlc().wall_ms, e.op.hlc().logical, e.op.hlc().peer_id.clone());
-            !b_fingerprints.contains(&fp)
-        })
-        .map(|e| e.op.clone())
-        .collect();
-    let a_sent = ops_for_b.len();
-
-    // B sends to A: ops B has that A doesn't
-    let ops_for_a: Vec<CrdtOp> = peer_b_log
-        .iter()
-        .filter(|e| {
-            let fp = (e.op.hlc().wall_ms, e.op.hlc().logical, e.op.hlc().peer_id.clone());
-            !a_fingerprints.contains(&fp)
-        })
-        .map(|e| e.op.clone())
-        .collect();
-    let b_sent = ops_for_a.len();
-
-    // Apply deltas (idempotent via HLC dedup in op_log)
-    for op in ops_for_b { peer_b_log.append(op); }
-    for op in ops_for_a { peer_a_log.append(op); }
-
-    // Update cursors
-    cursor_b.observe(peer_a_id, peer_a_log.max_seq());
-    cursor_a.observe(peer_b_id, peer_b_log.max_seq());
-
-    (a_sent, b_sent)
-}
-
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crdt::{clocks::HlcTimestamp, merge::CrdtOp};
-    use crate::storage::op_log::OpLog;
+    use crate::crdt::clocks::HlcTimestamp;
 
-    fn insert_op(table: &str, row_id: &str, wall: u64, peer: &str) -> CrdtOp {
+    fn insert_op(row_id: &str, wall: u64, peer: &str) -> CrdtOp {
         CrdtOp::InsertRow {
-            table: table.to_string(),
+            table: "t".to_string(),
             row_id: row_id.to_string(),
             hlc: HlcTimestamp::new(wall, 0, peer),
+            ctx: VersionVector::new(),
             cells: vec![],
         }
     }
 
-    #[test]
-    fn bidirectional_sync_convergence() {
-        let mut log_a = OpLog::new();
-        let mut log_b = OpLog::new();
-        let mut cursor_a = SyncCursor::new();
-        let mut cursor_b = SyncCursor::new();
-
-        log_a.append(insert_op("t", "r1", 100, "A"));
-        log_a.append(insert_op("t", "r2", 101, "A"));
-        log_b.append(insert_op("t", "r3", 102, "B"));
-
-        sync_peers(&mut log_a, &mut log_b, "A", "B", &mut cursor_a, &mut cursor_b);
-
-        // Both should have 3 entries after sync
-        assert_eq!(log_a.len(), 3);
-        assert_eq!(log_b.len(), 3);
+    fn apply(log: &mut OpLog, ops: Vec<CrdtOp>) {
+        for op in ops {
+            log.append(op);
+        }
     }
 
     #[test]
-    fn idempotent_sync() {
-        let mut log_a = OpLog::new();
-        let mut log_b = OpLog::new();
-        let mut ca = SyncCursor::new();
-        let mut cb = SyncCursor::new();
+    fn exchange_converges_and_is_idempotent() {
+        let mut a = OpLog::new();
+        let mut b = OpLog::new();
+        a.append(insert_op("r1", 100, "A"));
+        a.append(insert_op("r2", 101, "A"));
+        b.append(insert_op("r3", 102, "B"));
 
-        log_a.append(insert_op("t", "r1", 100, "A"));
-        sync_peers(&mut log_a, &mut log_b, "A", "B", &mut ca, &mut cb);
-        let len_after_first = log_b.len();
+        let (for_a, for_b) = exchange(&a, &b);
+        assert_eq!((for_a.len(), for_b.len()), (1, 2));
+        apply(&mut a, for_a);
+        apply(&mut b, for_b);
+        assert_eq!(a.frontier(), b.frontier());
 
-        // Sync again — should be idempotent
-        sync_peers(&mut log_a, &mut log_b, "A", "B", &mut ca, &mut cb);
-        assert_eq!(log_b.len(), len_after_first, "Repeated sync must not add entries");
+        let (for_a, for_b) = exchange(&a, &b);
+        assert!(for_a.is_empty() && for_b.is_empty(), "nothing left to send");
     }
 
     #[test]
-    fn out_of_order_delivery_same_final_state() {
-        let mut log_normal = OpLog::new();
-        let mut log_reversed = OpLog::new();
+    fn ops_are_relayed_through_an_intermediate_peer() {
+        let mut a = OpLog::new();
+        let mut b = OpLog::new();
+        let mut c = OpLog::new();
+        a.append(insert_op("r1", 100, "A"));
 
-        let op1 = insert_op("t", "r1", 100, "A");
-        let op2 = insert_op("t", "r2", 101, "A");
+        let (_, for_b) = exchange(&a, &b);
+        apply(&mut b, for_b);
+        let (_, for_c) = exchange(&b, &c);
+        apply(&mut c, for_c);
 
-        log_normal.append(op1.clone());
-        log_normal.append(op2.clone());
-
-        // Apply in reverse order
-        log_reversed.append(op2.clone());
-        log_reversed.append(op1.clone());
-
-        assert_eq!(log_normal.len(), log_reversed.len());
-    }
-
-    #[test]
-    fn merkle_diff_detects_divergence() {
-        let mut log_a = OpLog::new();
-        let mut log_b = OpLog::new();
-
-        log_a.append(insert_op("t", "r1", 100, "A"));
-        log_b.append(insert_op("t", "r2", 101, "B"));
-
-        let digest_a = MerkleDigest::build(&log_a, 10);
-        let digest_b = MerkleDigest::build(&log_b, 10);
-
-        let diffs = digest_a.diff_buckets(&digest_b);
-        assert!(!diffs.is_empty(), "Different logs must produce different Merkle digests");
+        assert!(
+            c.contains(&HlcTimestamp::new(100, 0, "A")),
+            "A's op reached C via B"
+        );
     }
 }

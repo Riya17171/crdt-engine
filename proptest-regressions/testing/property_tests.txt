@@ -1,0 +1,11 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc d1da71bc58154d51c59d98ffdfcfb1b5b22e21b9414377a24cef24f6b815322d # shrinks to actions = [Write(1, None)]
+cc 7905de0af8464bf71deae668233f898f3157923be4dfc3821b7dfee43e8f2dd8 # shrinks to skews = [0, 0, 0], actions = [InsertUser { peer: 0, id: 0, email: 0 }, DeleteUser { peer: 0, id: 0 }, InsertUser { peer: 1, id: 0, email: 0 }]
+cc f51aa763c44a692f20779c7773ac1f00c1294b98ecae91464d9235f9059115a1 # shrinks to skews = [0, 0, 0], actions = [InsertUser { peer: 1, id: 2, email: 0 }, InsertUser { peer: 0, id: 2, email: 0 }, Sync { a: 2, b: 0 }, DeleteUser { peer: 0, id: 2 }]
+cc dc80c0702ade9188e8c226c704c13ae3502be3ced688664ffb6d908f88545df8 # shrinks to skews = [0, 0, 0], actions = [InsertUser { peer: 0, id: 0, email: 0 }, InsertUser { peer: 1, id: 1, email: 0 }]
+cc 108fd49c424c1f17f8e2aa9c827ba12f77b0cb70653727cc8ede54f4dc7a867a # shrinks to skews = [0, 0, 0], actions = [InsertUser { peer: 0, id: 0, email: 1 }, InsertUser { peer: 1, id: 2, email: 0 }, InsertUser { peer: 0, id: 1, email: 0 }]

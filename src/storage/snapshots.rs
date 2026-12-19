@@ -1,91 +1,71 @@
-//! Deterministic canonical snapshot serialization and BLAKE3 hashing.
+//! Deterministic snapshot hash of what a peer shows.
 //!
-//! ## Canonical Serialization Rules
-//! 1. Tables serialized in lexicographic name order
-//! 2. Rows serialized in primary-key order
-//! 3. Columns serialized in schema-defined order
-//! 4. Tombstoned rows INCLUDED with a tombstone marker
-//! 5. Each cell hashed by its CANONICAL VALUE only (not all MV entries)
-//! 6. Nulls encoded as a distinct 0x00 byte prefix
-//! 7. Values encoded as 0x01 prefix + little-endian bincode bytes
-//! 8. Integers: always 8-byte little-endian i64
-//! 9. Floats: IEEE 754 bits reinterpreted as u64 (NaN canonicalized to 0x7FF8000000000000)
+//! Two peers with the same set of operations have identical stores, and so
+//! identical hashes; comparing hashes is the cheap way to check convergence.
+//! (The tests also compare the full stores, which is stricter.)
 //!
-//! ## Why Canonical Value (not all MV entries)?
-//! Hashing all MV-Register entries (keyed by HLC) causes order-invariance failures:
-//! the same logical scenario run at different wall-clock times produces different HLCs
-//! in the ReserveUnique / null-write operations, making hashes diverge even when the
-//! visible (canonical) state is identical. By hashing only the canonical value — the
-//! deterministic winner of the MV-register total order — we produce a hash that:
-//!   (a) is identical across all sync orderings and run times
-//!   (b) still captures the complete visible logical state
-//!   (c) distinguishes null from absent from a real value
+//! The hash covers, in a fixed order:
+//! - tables by name, then every row id the table knows of, sorted;
+//! - each row's state: `L` live, `H` live but hidden by a constraint,
+//!   `T` deleted but kept as an FK tombstone, `D` deleted;
+//! - each schema column's canonical value: `EMPTY` if never written, `0x00`
+//!   for NULL, or `0x01` + 8-byte little-endian length + the bytes.
 //!
-//! These rules guarantee bit-identical hashes across:
-//! - merge orders
-//! - sync orders
-//! - run times (different wall-clock starts)
-//! - operating systems
-//! - architectures (via explicit endianness)
+//! Only canonical values are hashed, not every concurrent value with its HLC,
+//! so the hash describes what queries return.
 
 use crate::storage::row_store::RowStore;
+use std::collections::BTreeSet;
 
-/// Compute a deterministic BLAKE3 snapshot hash of the entire database state.
-///
-/// The hash covers: all tables, all rows (including tombstoned), canonical cell values.
 pub fn compute_snapshot_hash(store: &RowStore) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
-
-    // Tables in lexicographic order
-    for (table_name, table_state) in &store.tables {
-        // Table separator
+    for (table_name, table) in &store.tables {
         hasher.update(b"T:");
         hasher.update(table_name.as_bytes());
         hasher.update(b"|");
 
-        // All rows (including tombstoned) in primary-key order
-        let mut rows: Vec<_> = table_state.rows.iter().collect();
-        rows.sort_by_key(|(id, _)| id.as_str());
-
-        for (row_id, row) in &rows {
-            // Row membership state
-            let is_tombstoned = table_state.membership.rows.get(*row_id)
-                .map(|e| e.is_tombstoned())
-                .unwrap_or(false);
-            let is_live = table_state.membership.is_visible(row_id);
-
+        let row_ids: BTreeSet<&String> = table
+            .rows
+            .keys()
+            .chain(table.membership.rows.keys())
+            .collect();
+        for row_id in row_ids {
+            let entry = table.membership.rows.get(row_id);
+            let state: &[u8] = match entry {
+                Some(e) if e.is_live() && table.hidden.contains_key(row_id) => b"H",
+                Some(e) if e.is_live() => b"L",
+                Some(e) if e.is_tombstoned() => b"T",
+                _ => b"D",
+            };
             hasher.update(b"R:");
             hasher.update(row_id.as_bytes());
-            hasher.update(if is_tombstoned { b"T" } else if is_live { b"L" } else { b"D" });
+            hasher.update(state);
             hasher.update(b"|");
 
-            // Columns in schema-defined order — hash CANONICAL VALUE ONLY
-            for col_def in &table_state.schema.columns {
+            let row = table.rows.get(row_id);
+            for col in &table.schema.columns {
                 hasher.update(b"C:");
-                hasher.update(col_def.name.as_bytes());
+                hasher.update(col.name.as_bytes());
                 hasher.update(b":");
-
-                // Use only the canonical (visible) cell value, not the full MV-register.
-                // This is order-invariant: same logical state → same hash regardless of
-                // which HLC timestamps the entries carry.
-                match row.cells.get(&col_def.name) {
-                    None => { hasher.update(b"EMPTY"); }
-                    Some(reg) => {
-                        match reg.read() {
-                            None => { hasher.update(b"\x00"); }  // NULL canonical value
-                            Some(v) => {
-                                hasher.update(b"\x01");           // Non-null
-                                hasher.update(&(v.len() as u64).to_le_bytes());
-                                hasher.update(v);
-                            }
-                        }
+                match row.and_then(|r| r.cells.get(&col.name)) {
+                    None => {
+                        hasher.update(b"EMPTY");
                     }
+                    Some(reg) => match reg.read() {
+                        None => {
+                            hasher.update(b"\x00");
+                        }
+                        Some(v) => {
+                            hasher.update(b"\x01");
+                            hasher.update(&(v.len() as u64).to_le_bytes());
+                            hasher.update(v);
+                        }
+                    },
                 }
                 hasher.update(b"|");
             }
         }
     }
-
     *hasher.finalize().as_bytes()
 }
 
@@ -107,15 +87,32 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crdt::{clocks::HlcTimestamp, merge::{TableSchema, ColumnDef, ColumnType}};
+    use crate::crdt::{
+        clocks::HlcTimestamp,
+        merge::{ColumnDef, ColumnType, TableSchema},
+    };
     use crate::storage::row_store::RowStore;
 
     fn make_schema() -> TableSchema {
         TableSchema {
             name: "users".into(),
             columns: vec![
-                ColumnDef { name: "id".into(), col_type: ColumnType::Text, not_null: true, default_value: None, primary_key: true, unique: false },
-                ColumnDef { name: "name".into(), col_type: ColumnType::Text, not_null: false, default_value: None, primary_key: false, unique: false },
+                ColumnDef {
+                    name: "id".into(),
+                    col_type: ColumnType::Text,
+                    not_null: true,
+                    default_value: None,
+                    primary_key: true,
+                    unique: false,
+                },
+                ColumnDef {
+                    name: "name".into(),
+                    col_type: ColumnType::Text,
+                    not_null: false,
+                    default_value: None,
+                    primary_key: false,
+                    unique: false,
+                },
             ],
             foreign_keys: vec![],
             indexes: vec![],
@@ -123,7 +120,9 @@ mod tests {
         }
     }
 
-    fn ts(wall: u64, peer: &str) -> HlcTimestamp { HlcTimestamp::new(wall, 0, peer) }
+    fn ts(wall: u64, peer: &str) -> HlcTimestamp {
+        HlcTimestamp::new(wall, 0, peer)
+    }
     fn cell(col: &str, val: &str) -> (String, Option<Vec<u8>>) {
         (col.to_string(), Some(val.as_bytes().to_vec()))
     }
@@ -152,13 +151,21 @@ mod tests {
         a.create_table(make_schema());
         b.create_table(make_schema());
 
-        a.tables.get_mut("users").unwrap()
-            .insert_row("u1", &ts(100, "A"), vec![cell("name", "Alice")]);
-        b.tables.get_mut("users").unwrap()
-            .insert_row("u2", &ts(101, "B"), vec![cell("name", "Bob")]);
+        a.tables.get_mut("users").unwrap().insert_row(
+            "u1",
+            &ts(100, "A"),
+            vec![cell("name", "Alice")],
+        );
+        b.tables.get_mut("users").unwrap().insert_row(
+            "u2",
+            &ts(101, "B"),
+            vec![cell("name", "Bob")],
+        );
 
-        let mut ab = a.clone(); ab.merge(&b);
-        let mut ba = b.clone(); ba.merge(&a);
+        let mut ab = a.clone();
+        ab.merge(&b);
+        let mut ba = b.clone();
+        ba.merge(&a);
 
         assert_eq!(
             compute_snapshot_hash(&ab),

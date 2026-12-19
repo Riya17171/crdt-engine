@@ -1,15 +1,19 @@
-//! Multi-Value (MV) Register with causal compaction.
+//! Multi-value register with causal contexts.
 //!
-//! ## CRDT Invariants
-//! - **Commutativity**: merge(A,B) == merge(B,A) — union + dominance prune is symmetric
-//! - **Associativity**: merge(merge(A,B),C) == merge(A,merge(B,C)) — union is associative
-//! - **Idempotence**: merge(A,A) == A — duplicate entries pruned by dominance
+//! Each write carries the writer's version vector (`ctx`). A write overwrites
+//! exactly the values its writer had seen: an entry is removed once some
+//! write's context covers it. Writes the writer had not seen are concurrent and
+//! stay, so after a merge the register holds every concurrent value and the
+//! application can see the conflict.
 //!
-//! ## Causal Compaction
-//! Entry X dominates entry Y iff X.peer_id == Y.peer_id AND X.hlc >= Y.hlc.
-//! Only truly concurrent entries (different peers, incomparable clocks) coexist.
+//! The register keeps the merge of every context it has absorbed, so the
+//! result does not depend on the order writes arrive in, and `merge` is a
+//! join: commutative, associative and idempotent.
+//!
+//! Reads return one canonical value, the concurrent entry with the largest
+//! HLC, so every peer reads the same value.
 
-use crate::crdt::clocks::HlcTimestamp;
+use crate::crdt::clocks::{HlcTimestamp, VersionVector};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -19,142 +23,163 @@ pub struct MvEntry {
     pub value: Option<Vec<u8>>,
 }
 
-impl MvEntry {
-    /// Entry A dominates B if same peer and A.hlc >= B.hlc
-    pub fn dominates(&self, other: &MvEntry) -> bool {
-        self.hlc.peer_id == other.hlc.peer_id && self.hlc >= other.hlc
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct MvRegister {
-    /// Keyed by (wall_ms, logical, peer_id) for stable BTree ordering
-    entries: BTreeMap<(u64, u32, String), MvEntry>,
+    /// Live (not yet overwritten) entries, ordered by HLC.
+    entries: BTreeMap<HlcTimestamp, MvEntry>,
+    /// Union of the contexts of every write absorbed so far. Any entry it
+    /// covers has been overwritten.
+    ctx: VersionVector,
 }
 
 impl MvRegister {
-    pub fn new() -> Self { Self::default() }
-
-    /// Write a new value. Removes prior entries from the same peer (causal compaction).
-    pub fn write(&mut self, hlc: HlcTimestamp, value: Option<Vec<u8>>) {
-        let peer = hlc.peer_id.clone();
-        // Remove all prior same-peer entries (they are dominated by this write)
-        self.entries.retain(|_, e| e.hlc.peer_id != peer);
-        let key = (hlc.wall_ms, hlc.logical, hlc.peer_id.clone());
-        self.entries.insert(key, MvEntry { hlc, value });
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// Merge two MV-registers: union entries, then compact dominated ones.
-    pub fn merge(&mut self, other: &MvRegister) {
-        for (key, entry) in &other.entries {
-            self.entries.entry(key.clone()).or_insert_with(|| entry.clone());
+    /// Apply a write made by a writer whose causal context was `ctx`.
+    pub fn write(&mut self, hlc: HlcTimestamp, value: Option<Vec<u8>>, ctx: &VersionVector) {
+        self.ctx.merge(ctx);
+        if !self.ctx.dominates_ts(&hlc) {
+            self.entries.insert(hlc.clone(), MvEntry { hlc, value });
         }
-        self.compact();
+        self.prune();
     }
 
-    /// Remove entries dominated by another entry in the set.
-    fn compact(&mut self) {
-        let entries: Vec<_> = self.entries.values().cloned().collect();
-        self.entries.retain(|_, candidate| {
-            !entries.iter().any(|e| e.dominates(candidate) && e.hlc != candidate.hlc)
-        });
+    /// Context of a local writer that has seen every entry in this register.
+    pub fn local_context(&self) -> VersionVector {
+        let mut ctx = self.ctx.clone();
+        for hlc in self.entries.keys() {
+            ctx.observe(hlc);
+        }
+        ctx
     }
 
-    /// All concurrent values (full MV set).
+    /// State-based merge.
+    pub fn merge(&mut self, other: &MvRegister) {
+        self.ctx.merge(&other.ctx);
+        for (hlc, entry) in &other.entries {
+            self.entries
+                .entry(hlc.clone())
+                .or_insert_with(|| entry.clone());
+        }
+        self.prune();
+    }
+
+    fn prune(&mut self) {
+        let ctx = &self.ctx;
+        self.entries.retain(|hlc, _| !ctx.dominates_ts(hlc));
+    }
+
+    /// All concurrent values.
     pub fn values(&self) -> impl Iterator<Item = &MvEntry> {
         self.entries.values()
     }
 
-    /// Canonical winner: max by (wall_ms, logical, peer_id) — deterministic total order.
+    /// The value every peer reads: the concurrent entry with the largest HLC.
     pub fn canonical_value(&self) -> Option<&MvEntry> {
-        self.entries.values().last()
+        self.entries.values().next_back()
     }
 
     pub fn read(&self) -> Option<&[u8]> {
         self.canonical_value().and_then(|e| e.value.as_deref())
     }
 
-    pub fn is_empty(&self) -> bool { self.entries.is_empty() }
-
-    pub fn is_deleted(&self) -> bool {
-        match self.canonical_value() {
-            Some(e) => e.value.is_none(),
-            None => true,
-        }
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
-    pub fn concurrent_count(&self) -> usize { self.entries.len() }
-
-    pub fn entries_snapshot(&self) -> &BTreeMap<(u64, u32, String), MvEntry> {
-        &self.entries
+    /// Number of concurrent values. More than 1 means a write conflict.
+    pub fn concurrent_count(&self) -> usize {
+        self.entries.len()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn ts(wall: u64, logical: u32, peer: &str) -> HlcTimestamp {
-        HlcTimestamp::new(wall, logical, peer)
+    use crate::crdt::merge::CrdtMerge;
+
+    fn ts(wall: u64, peer: &str) -> HlcTimestamp {
+        HlcTimestamp::new(wall, 0, peer)
     }
-    fn bytes(s: &str) -> Option<Vec<u8>> { Some(s.as_bytes().to_vec()) }
+    fn bytes(s: &str) -> Option<Vec<u8>> {
+        Some(s.as_bytes().to_vec())
+    }
+    fn ctx(seen: &[&HlcTimestamp]) -> VersionVector {
+        let mut vv = VersionVector::new();
+        for t in seen {
+            vv.observe(t);
+        }
+        vv
+    }
 
     #[test]
-    fn single_write_and_read() {
+    fn later_write_by_same_peer_overwrites() {
         let mut reg = MvRegister::new();
-        reg.write(ts(100, 0, "A"), bytes("Alice"));
-        assert_eq!(reg.read(), Some(b"Alice".as_ref()));
-    }
-
-    #[test]
-    fn later_write_same_peer_dominates() {
-        let mut reg = MvRegister::new();
-        reg.write(ts(100, 0, "A"), bytes("Alice"));
-        reg.write(ts(200, 0, "A"), bytes("Alice Cooper"));
+        let t1 = ts(100, "A");
+        reg.write(t1.clone(), bytes("Alice"), &VersionVector::new());
+        reg.write(ts(200, "A"), bytes("Alice Cooper"), &ctx(&[&t1]));
         assert_eq!(reg.concurrent_count(), 1);
         assert_eq!(reg.read(), Some(b"Alice Cooper".as_ref()));
+    }
+
+    #[test]
+    fn write_by_another_peer_that_saw_the_value_overwrites_it() {
+        // B saw A's write before overwriting it: not a conflict.
+        let mut reg = MvRegister::new();
+        let t1 = ts(100, "A");
+        reg.write(t1.clone(), bytes("v1"), &VersionVector::new());
+        reg.write(ts(200, "B"), bytes("v2"), &ctx(&[&t1]));
+        assert_eq!(reg.concurrent_count(), 1);
+        assert_eq!(reg.read(), Some(b"v2".as_ref()));
     }
 
     #[test]
     fn concurrent_writes_both_survive() {
         let mut a = MvRegister::new();
         let mut b = MvRegister::new();
-        a.write(ts(100, 0, "A"), bytes("Alice Cooper"));
-        b.write(ts(100, 0, "B"), bytes("alice@ex.org"));
+        a.write(ts(100, "A"), bytes("from A"), &VersionVector::new());
+        b.write(ts(100, "B"), bytes("from B"), &VersionVector::new());
         a.merge(&b);
         assert_eq!(a.concurrent_count(), 2);
+        assert_eq!(
+            a.read(),
+            Some(b"from B".as_ref()),
+            "largest HLC is canonical"
+        );
     }
 
     #[test]
-    fn merge_commutative() {
+    fn overwrite_arriving_before_the_value_it_overwrote() {
+        let t1 = ts(100, "A");
+        let mut in_order = MvRegister::new();
+        in_order.write(t1.clone(), bytes("v1"), &VersionVector::new());
+        in_order.write(ts(200, "B"), bytes("v2"), &ctx(&[&t1]));
+
+        let mut reversed = MvRegister::new();
+        reversed.write(ts(200, "B"), bytes("v2"), &ctx(&[&t1]));
+        reversed.write(t1, bytes("v1"), &VersionVector::new());
+
+        assert_eq!(in_order, reversed);
+        assert_eq!(reversed.concurrent_count(), 1);
+    }
+
+    #[test]
+    fn merge_is_commutative_associative_idempotent() {
+        let t1 = ts(100, "A");
         let mut a = MvRegister::new();
+        a.write(t1.clone(), bytes("va"), &VersionVector::new());
         let mut b = MvRegister::new();
-        a.write(ts(100, 0, "A"), bytes("v1"));
-        b.write(ts(100, 0, "B"), bytes("v2"));
-        let mut ab = a.clone(); ab.merge(&b);
-        let mut ba = b.clone(); ba.merge(&a);
-        assert_eq!(ab, ba);
-    }
-
-    #[test]
-    fn merge_idempotent() {
-        let mut reg = MvRegister::new();
-        reg.write(ts(100, 0, "A"), bytes("v1"));
-        let orig = reg.clone();
-        reg.merge(&orig);
-        assert_eq!(reg, orig);
-    }
-
-    #[test]
-    fn merge_associative() {
-        let mut a = MvRegister::new();
-        let mut b = MvRegister::new();
+        b.write(ts(101, "B"), bytes("vb"), &ctx(&[&t1]));
         let mut c = MvRegister::new();
-        a.write(ts(100, 0, "A"), bytes("va"));
-        b.write(ts(101, 0, "B"), bytes("vb"));
-        c.write(ts(102, 0, "C"), bytes("vc"));
-        let mut ab_c = a.clone(); ab_c.merge(&b); ab_c.merge(&c);
-        let mut bc = b.clone(); bc.merge(&c);
-        let mut a_bc = a.clone(); a_bc.merge(&bc);
-        assert_eq!(ab_c, a_bc);
+        c.write(ts(102, "C"), bytes("vc"), &VersionVector::new());
+
+        assert_eq!(a.clone().merged(&b), b.clone().merged(&a));
+        assert_eq!(
+            a.clone().merged(&b).merged(&c),
+            a.clone().merged(&b.clone().merged(&c))
+        );
+        assert_eq!(a.clone().merged(&a), a);
     }
 }
